@@ -832,7 +832,7 @@ def train_model(
 
 def test_model(
         model, device,
-        test_loader, metadata_test,
+        test_loader,
         criterion=None,
     ) -> TestResult:
     """Valuta il Test set utilizzando il modello fornito e ne restituisce i risultati in uno oggetto TestResult.
@@ -843,7 +843,6 @@ def test_model(
         model: Il modello da valutare.
         device: Il dispositivo su cui eseguire il calcolo.
         test_loader: Il DataLoader per il test set.
-        metadata_test: Il DataFrame contenente i metadati del test set.
         criterion (opzionale): La funzione di loss da utilizzare. Default è None.
 
     Raises:
@@ -864,6 +863,8 @@ def test_model(
 
     test_loss, test_acc, test_macrof1 = test_metrics
     y_preds, y_true, y_probs = test_output
+
+    metadata_test = test_loader.dataset.metadata
 
     if len(metadata_test) != y_preds.numel():
         raise ValueError(

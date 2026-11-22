@@ -73,9 +73,7 @@ class CrossValidationReport:
         - confusion_matrix_{oof|holdout}.png (matrice di confusione normalizzata).
 
     Args:
-        y_true (np.ndarray): Etichette reali codificate del dataset utilizzato nell'esperimento, dopo eventuali operazioni di sottocampionamento.
-        metadata (pd.DataFrame): Metadati dei campioni, allineati per posizione a y_true. Deve contenere le colonne "FlowID" e "DatasetID".
-        folds (list[tuple]): Split esterni pianificati. Ogni tupla contiene gli indici dei campioni non destinati al test e gli indici dei campioni di test, riferiti alle posizioni in y_true e metadata.
+        folds (list[tuple]): Split esterni pianificati. Ogni tupla contiene gli indici dei campioni non destinati al test e gli indici dei campioni di test.
         class_names (list[str]): Nomi delle classi, ordinati secondo la codifica numerica delle etichette.
         activated (bool, optional): Indica se la raccolta dei risultati e la generazione del report sono abilitate. Defaults to True.
     
@@ -86,7 +84,7 @@ class CrossValidationReport:
     #   ################################################################    #
     #   Inizializzazione e funzioni ausiliarie.
 
-    def __init__(self, y_true, metadata, folds, class_names, activated: bool = True):
+    def __init__(self, folds, class_names, activated: bool = True):
 
         #	############################################################	#
         #   Inizializzazione degli attributi interni.
@@ -96,10 +94,6 @@ class CrossValidationReport:
         self.activated = activated
         if not activated:
             return
-
-        self.y_true = y_true
-
-        self.metadata = metadata[["FlowID", "DatasetID"]].reset_index(drop=True).copy()
 
         self.folds = folds
         self.protocol = "holdout" if len(folds) == 1 else "stratified_kfold"
@@ -111,7 +105,10 @@ class CrossValidationReport:
         self.rows = []
         self.predictions = []
 
-        self.test_counts = np.zeros(self.y_true.size, dtype=np.int64)
+        non_test, test = folds[0]
+        self.num_samples = len(non_test) + len(test)
+        
+        self.test_counts = np.zeros(self.num_samples, dtype=np.int64)
         planned_counts = np.zeros_like(self.test_counts)
 
         for fold_index, (non_test, test) in enumerate(folds):
@@ -175,8 +172,8 @@ class CrossValidationReport:
 
         covered = int(np.count_nonzero(self.test_counts))
         print(
-            f"Copertura dataset: {covered} / {self.y_true.size} "
-            f"({100.0 * covered / self.y_true.size:.2f}%)\n"
+            f"Copertura dataset: {covered} / {self.num_samples} "
+            f"({100.0 * covered / self.num_samples:.2f}%)\n"
             f"Copertura test pianificati: {100.0 * covered / self.planned_samples:.2f}%"
         )
 
@@ -364,9 +361,8 @@ class CrossValidationReport:
                 "Predizioni del fold incomplete o non allineate."
             )
 
-        # Prepara le predizioni del test con le informazioni aggiuntive: Fold, SampleIndex e DatasetID.
+        # Prepara le predizioni del test con le informazioni aggiuntive: Fold, SampleIndex.
         pooled = test_predictions.reset_index(drop=True).copy()
-        pooled.insert(0, "DatasetID", self.metadata["DatasetID"].iloc[test_indices].to_numpy())
         pooled.insert(0, "Fold", int(fold_index))
         pooled.insert(0, "SampleIndex", test_indices)
         self.predictions.append(pooled)
@@ -461,7 +457,7 @@ class CrossValidationReport:
             .sort_values("SampleIndex")
             .reset_index(drop=True)
             if self.predictions
-            else pd.DataFrame(columns=["SampleIndex", "Fold", "DatasetID", "FlowID", "Actual", "Predicted"])
+            else pd.DataFrame(columns=["SampleIndex", "Fold", "FlowID", "Actual", "Predicted"])
         )
 
         covered = int(np.count_nonzero(self.test_counts))
@@ -508,10 +504,10 @@ class CrossValidationReport:
                 "statistics": fold_metrics,
             },
             "coverage": {
-                "n_samples": int(self.y_true.size),
+                "n_samples": int(self.num_samples),
                 "planned_test_samples": self.planned_samples,
                 "evaluated_test_samples": int(covered),
-                "dataset_coverage": covered / int(self.y_true.size),
+                "dataset_coverage": covered / int(self.num_samples),
                 "planned_test_coverage": covered / self.planned_samples,
             },
             "pooled_metrics": pooled_metrics,

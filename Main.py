@@ -21,28 +21,13 @@ from Source.configuration import \
 	parse_args, \
 	find_session_config
 from Source.utils import TerminalLog
-from Source.utils import \
-	atomic_write, \
-	atomic_dump_json
+from Source.utils import atomic_dump_json
 
 # Dataset loading and manipulation
 import numpy as np
 import pandas as pd
 from pathlib import Path
-import pickle
-from torch.utils.data import DataLoader
-from Source.traffic_dataset import TrafficDataset
-from Source.traffic_dataset import \
-	load_dataset, \
-	encode_labels, \
-	reduce_dataset, \
-	split_dataset, \
-	split_train_val, \
-	get_fold_directory, \
-	extract_subset
-
-# Preprocessing
-from sklearn.preprocessing import MinMaxScaler, FunctionTransformer
+from Source.traffic_dataset import prepare_data_pipeline
 
 # Machine Learning and Quantum ML
 import torch
@@ -52,7 +37,6 @@ from Source.models import _BaseModel
 from Source.models import \
 	weight_init, \
 	check_model_compatibility, \
-	get_model_input_shape, \
 	select_model
 from Source.training_functions import \
 	train_model, \
@@ -78,11 +62,10 @@ import warnings
 from Source.utils import \
 	parse_seconds, \
 	check_positive_int, \
-	check_integer_array, \
 	check_seconds
 
 #	####################################################################	#
-#	Calcolo dei parametri di esecuzione.
+#	Calcolo dei parametri di esecuzione e dei percorsi di output.
 
 def get_flowpic_dir() -> Path:
 	""" Sostituisce il nome 'flowpic' al posto di 'mirage' nel percorso del dataset. """
@@ -112,6 +95,28 @@ def get_flowpic_dir() -> Path:
 	geometry = f"mtu{session_config.traffic.mtu}-bin{session_config.traffic.bin_size}"
 
 	return Path(*new_parts, geometry, filters_parts)
+
+	# end
+
+def get_fold_directory(output_dir: Path, fold_index: int) -> Path:
+	"""Crea e restituisce il percorso della directory dei risultati per il fold selezionato in modalità di addestramento.
+
+	Args:
+		output_dir (Path): Directory di output principale.
+		fold_index (int): Indice del fold selezionato.
+
+	Returns:
+		Path: Percorso della directory dei risultati per il fold selezionato.
+	"""
+
+	if not 0 <= fold_index < session_config.kfold.test_folds:
+		raise ValueError(
+			"Indice del fold non valido. \n"
+			f"Atteso: [0, {session_config.kfold.test_folds -1}], "
+			f"Ricevuto: {fold_index}"
+		)
+
+	return output_dir / f"fold{fold_index}"
 
 	# end
 
@@ -294,7 +299,7 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 
 	if source_environment != current_environment:
 		warnings.warn(
-			"La configurazione attuale della macchina non è compatibile con quella salvata nel file di configurazione: \n"
+			"\nLa configurazione attuale della macchina non è compatibile con quella salvata nel file di configurazione: \n"
 			f"Sorgente: {source_environment}. Corrente: {current_environment} \n"
 			"Si procederà con il caricamento dei pesi su CPU e la copia nei moduli già collocati. \n"
 			"Non è garantita l'equivalenza numerica bit-a-bit.",
@@ -303,145 +308,6 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 
 	# Restituisce la directory dei checkpoint se i controlli precedenti sono stati superati.
 	return checkpoint_dir, list(skipped_folds)
-
-	# end
-
-#	####################################################################	#
-#	Applicazione della strategia di data preprocessing.
-
-def build_scaler(X_train: np.ndarray, lengths_train: np.ndarray, fold_scaler_path: Path):
-	"""Costruisce e restituisce lo scaler per il training set.
-
-	Args:
-		X_train (np.ndarray): Array contenente i dati del training set.
-		lengths_train (np.ndarray): Array contenente le lunghezze valide per ciascun campione del training set.
-		fold_scaler_path (Path): Percorso del file in cui salvare o caricare lo scaler.
-
-	Raises:
-		FileNotFoundError: Se il file dello scaler non è disponibile in modalità di valutazione.
-		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata.
-		ValueError: Se lo scaler caricato non è compatibile con il numero di feature del training set.
-	
-	Returns:
-		Scaler adattato sui dati del training set.
-	"""
-
-	n_features = X_train.shape[-1]
-
-	check_minmax = lambda scaler: \
-		session_config.preprocessing.strategy == "MinMax" and \
-		not isinstance(scaler, MinMaxScaler)
-
-	check_log1p = lambda scaler: \
-		session_config.preprocessing.strategy == "Log1p" and \
-		not isinstance(scaler, FunctionTransformer) and \
-		scaler.func is not np.log1p
-
-	#	################################################################	#
-	#	Per la modalità di valutazione:
-	#	Recupera lo scaler dal checkpoint.
-
-	if not runtime_config.launch.exec_mode_train and not fold_scaler_path.is_file():
-		print(
-			"\nErrore nel caricamento dello scaler: \n"
-			f"Scaler del checkpoint non disponibile: '{fold_scaler_path}' \n"
-			"Non è possibile garantire il preprocessing originale."
-		)
-
-	if not runtime_config.launch.exec_mode_train and fold_scaler_path.is_file():
-
-		with fold_scaler_path.open("rb") as stream:
-			scaler = pickle.load(stream)
-
-		if check_minmax(scaler):
-			raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax.")
-		if check_log1p(scaler):
-			raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p.")
-
-		if getattr(scaler, "n_features_in_", None) != n_features:
-			raise ValueError(
-				"Errore nel caricamento dello scaler: \n"
-				"Lo scaler caricato non è compatibile con il numero di feature del training set."
-			)
-
-	#	################################################################	#
-	#	Per la modalità di addestramento:
-	#	Crea e adatta lo scaler sui dati del training set corrente.
-
-	else:
-		if session_config.preprocessing.strategy == "MinMax":
-			scaler = MinMaxScaler(feature_range=(0, 1))
-
-		if session_config.preprocessing.strategy == "Log1p":
-			# Esalta i bin con pochi pacchetti rispetto ai burst dominanti.
-			scaler = FunctionTransformer(func=np.log1p, validate=True)
-
-		else:
-			# Controllo già eseguito in configuration.py
-			pass
-
-		if lengths_train is not None:
-			valid_train = np.arange(X_train.shape[1])[None, :] < lengths_train[:, None]
-			fit_data = X_train[valid_train]
-		else:
-			fit_data = X_train.reshape(-1, n_features)
-
-		scaler.fit(fit_data)
-
-		# Salvataggio dello scaler per il fold corrente.
-		atomic_write(
-			fold_scaler_path,
-			lambda stream: pickle.dump(scaler, stream)
-		)
-
-		# end if exec_mode_train
-
-	return scaler
-
-	# end
-
-def apply_data_preprocessing(X, scaler, lengths):
-	"""Applica il preprocessing ai dati utilizzando lo scaler specificato, lavorando solo sulle lunghezze valide dei campioni. Valido solo per dataset di tipo Mirage (sequenze di pacchetti).
-
-	Args:
-		X (np.ndarray): Array contenente i dati da preprocessare.
-		scaler: Oggetto scaler utilizzato per normalizzare i dati.
-		lengths (np.ndarray): Array contenente le lunghezze valide per ciascun campione.
-
-	Returns:
-		np.ndarray: Array contenente i dati preprocessati.
-	"""
-
-	height, width = get_model_input_shape(session_config, runtime_config)
-
-	#	################################################################	#
-	#	Caso FlowPic: tensore 4D (N, 1, H, W) senza vettore lengths.
-
-	if runtime_config.flags.is_flowpic:
-		X_proc = X[:, :, :height, :width].astype(np.float32, copy=True)
-		X_shape = X_proc.shape
-
-		X_proc = X_proc.reshape(-1, width)
-		X_proc = scaler.transform(X_proc)
-		X_proc = X_proc.reshape(X_shape)
-
-	#	################################################################	#
-	#	Caso Mirage: tensore 3D (N, H, W) con mascheramento tramite lengths.
-
-	else:
-		X_proc = X[:, :height, :].astype(np.float32, copy=True)
-
-		X_proc = X_proc.reshape(-1, width)
-		X_proc = scaler.transform(X_proc)
-		X_proc = X_proc.reshape(-1, height, width)
-
-		# Applicazione della maschera per azzerare i valori non validi.
-		valid = np.arange(height)[None, :] < lengths[:, None]
-		X_proc[~valid] = 0.0
-
-	#	################################################################	#
-
-	return X_proc.astype(np.float32, copy=False)
 
 	# end
 
@@ -734,7 +600,7 @@ def load_source_history(checkpoint_dir, fold_index):
 	"""Carica lo storico dell'addestramento da un file CSV, se disponibile, e determina l'epoca migliore in base alla metrica monitorata.
 
 	Args:
-		checkpoint_dir (Path): Directory contenente i checkpoint.
+		checkpoint_dir (Path): Directory dei checkpoint da cui caricare eventuali artefatti precedenti.
 		fold_index (int): Indice del fold per cui caricare lo storico.
 
 	Raises:
@@ -811,7 +677,7 @@ def main(terminal_log: TerminalLog):
 	print(f"Orario corrente: {datetime.fromtimestamp(total_start_time).strftime('%Y-%m-%d_%H:%M:%S')}")
 
 	#	-----------------------------------------------------------------	#
-	# 	Calcolo e salvataggio dei parametri di esecuzione.
+	# 	Calcolo dei parametri di esecuzione.
 
 	# Identificatore della sessione corrente e directory di output corrispondente.
 	session_id, output_dir = allocate_session(total_start_time)
@@ -872,117 +738,35 @@ def main(terminal_log: TerminalLog):
 
 	#	-----------------------------------------------------------------	#
 	#	Caricamento o generazione (opzionale) del dataset.
+	#	Riduzione del dataset (opzionale).
+	#	Generazione, verifica e salvataggio delle etichette per le classi del dataset.
+	# 	Generazione e verifica degli split per la cross-validation.
 
-	X_raw, y_raw, metadata = load_dataset(
-		Path(
-			"Dataset",
-			session_config.dataset.path
-			if not runtime_config.flags.is_flowpic
-			else get_flowpic_dir()
-		),
-		session_config,
-		runtime_config
-	)
-
-	# Verifica della correttezza dei dati caricati.
-	if X_raw is None or y_raw is None:
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Dati o etichette mancanti."
-		)
-
-	if len(X_raw) != len(y_raw):
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Dati e etichette non sono allineati."
-		)
-
-	# Verifica della correttezza dei metadati.
-	if metadata is None or not isinstance(metadata, pd.DataFrame):
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Metadati mancanti o non validi."
-		)
-
-	if list(metadata["DatasetID"]) != list(range(len(metadata))):
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"DatasetID non contiguo!"
-		)
-
-	if len(metadata) != y_raw.size or not {"FlowID", "DatasetID"}.issubset(metadata):
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Metadati incompleti o non allineati. \n"
-			f"Atteso: {y_raw.size} righe con colonne 'FlowID' e 'DatasetID'. \n"
-			f"Ricevuto: {len(metadata)} righe con colonne {list(metadata.columns)}."
-		)
-
-	#	-----------------------------------------------------------------	#
-	#	Generazione delle etichette per le classi del dataset.
-
-	# Creazione del percorso di output per la mappatura delle etichette.
+	# Percorso del file di output per la mappatura delle etichette.
 	labels_map_path = output_dir / "labels_map.json"
 
+	# Percorso del file JSON contenente la mappatura di riferimento delle etichette, se disponibile.
 	reference_labels_path = checkpoint_dir / "labels_map.json" if checkpoint_dir is not None else None
-	y_encoded, labels_map = encode_labels(X_raw, y_raw, reference_labels_path)
 
-	if runtime_config.launch.exec_mode_train or runtime_config.flags.save_output:
-		atomic_dump_json(labels_map_path, labels_map)
+	# Percorso completo del dataset da caricare.
+	dataset_path = Path(
+		"Dataset",
+		session_config.dataset.path
+		if not runtime_config.flags.is_flowpic
+		else get_flowpic_dir()
+	)
 
-	num_classes = check_positive_int(len(labels_map), "num_classes")
-	y_encoded = check_integer_array(y_encoded, num_classes, "y_encoded", allow_duplicates=True)
+	folds, class_names, prepare_fold = prepare_data_pipeline(
+		dataset_path, labels_map_path, reference_labels_path,
+		device, dtype,
+		session_config, runtime_config,
+	)
 
-	if set(labels_map) != set(range(num_classes)):
-		raise ValueError(
-			"Errore nel caricamento delle etichette delle classi: \n"
-			"Chiavi non consecutive in 'labels_map'."
-		)
-
+	num_classes = len(class_names)
 	class_ids = np.arange(num_classes)
-	class_names = [labels_map[int(i)] for i in class_ids]
 
 	print(f"\nNumero di classi: {num_classes}")
-	print(f"Etichette delle classi generate: {sorted(labels_map.values())}\n")
-
-	#	-----------------------------------------------------------------	#
-	#	Implementazione della K-fold cross-validation.
-
-	# Riduzione del dataset (opzionale).
-	X_raw, y_encoded, metadata = reduce_dataset(
-		X_raw, y_encoded, metadata,
-		session_config, runtime_config
-	)
-
-	# Suddivisione del dataset.
-	folds = split_dataset(
-		X_raw, y_encoded,
-		session_config, runtime_config
-	)
-
-	if not folds:
-		raise ValueError(
-			"Errore nella generazione dei folds: "
-			"Indici dei folds mancanti."
-		)
-
-	if len(folds) != session_config.kfold.test_folds:
-		raise ValueError(
-			"Errore nella generazione dei folds: \n"
-			"Il numero di folds generati non corrisponde al numero di test_folds specificato!"
-		)
-
-	for fold_index, (non_test, test) in enumerate(folds):
-		non_test = check_integer_array(non_test, y_encoded.size, "non-test")
-		test = check_integer_array(test, y_encoded.size, "test")
-		joined = np.concatenate((non_test, test))
-
-		if not np.array_equal(np.sort(joined), np.arange(y_encoded.size)):
-			raise ValueError(
-				"Errore nella generazione dei folds: \n"
-				f"Split esterno non disgiunto o incompleto nel 'fold{fold_index}'."
-			)
-
+	print(f"Etichette delle classi generate: {sorted(class_names)}\n")
 	print(f"\nNumero di fold pianificati: {len(folds)}")
 
 	#	-----------------------------------------------------------------	#
@@ -991,12 +775,9 @@ def main(terminal_log: TerminalLog):
 	print(f"\n#  {'-'*20}  #")
 
 	# Crea un rapporto completo della cross-validation solo se save_output=True.
-	cv_report = CrossValidationReport(
-		y_encoded, metadata, folds, class_names,
-		activated=runtime_config.flags.save_output
-	)
+	cv_report = CrossValidationReport(folds, class_names, runtime_config.flags.save_output)
 
-	for fold_index, current_fold in enumerate(folds):
+	for fold_index in range(len(folds)):
 
 		#	-------------------------------------------------------------	#
 		#	Verifica se il fold corrente deve essere saltato.
@@ -1022,7 +803,7 @@ def main(terminal_log: TerminalLog):
 		#	-------------------------------------------------------------	#
 		#	Creazione dei percorsi dei file di output.
 
-		fold_results_dir = get_fold_directory(output_dir, fold_index, session_config)
+		fold_results_dir = get_fold_directory(output_dir, fold_index)
 
 		#	Creazione della directory dei risultati per il fold selezionato.
 		#	Vale solo per la modalità di addestramento o se è abilitato il salvataggio dell'output.
@@ -1051,190 +832,23 @@ def main(terminal_log: TerminalLog):
 		fold_predictions_path = fold_results_dir / "predictions_test.csv"
 		fold_report_path = fold_results_dir / "classification_report.txt"
 
-		#	-------------------------------------------------------------	#
-		#	Suddivisione del dataset in Train / Val / Test.
+		#	------------------------------------------------------------	#
+		#	Calcolo degli indici di suddivisione del dataset in Train / Val / Test.
+		#	Verifica e salvataggio degli indici di split.
+		#	Costruzione dell'oggetto Dataset per PyTorch.
+		#	Costruzione dei DataLoader per PyTorch.
+		#	Verifica della lunghezza dei Loader.
+		
+		indices, loaders = prepare_fold(fold_index, artifact_dir)
 
-		temp_indices, test_indices = current_fold
-		train_indices, val_indices = split_train_val(
-			temp_indices, y_encoded[temp_indices],
-			session_config, runtime_config
-		)
+		train_indices, val_indices, test_indices = indices
+		train_loader, val_loader, test_loader = loaders
 
-		train_indices = check_integer_array(train_indices, y_encoded.size, "train")
-		val_indices = check_integer_array(val_indices, y_encoded.size, "validation")
-		test_indices = check_integer_array(test_indices, y_encoded.size, "test")
-
-		joined = np.sort(np.concatenate((train_indices, val_indices, test_indices)))
-		if not np.array_equal(joined, np.arange(y_encoded.size)):
-			raise ValueError(
-				"Errore nella verifica degli split: \n"
-				"Train / Validation / Test non disgiunti o incompleti."
-			)
-
+		# Inizio della registrazione del fold corrente nel report di cross-validation.
 		cv_report.start_fold(
 			fold_index, train_indices, val_indices, test_indices,
 			activated=runtime_config.flags.save_output
 		)
-
-		fold_training_seconds = None
-		fold_training_interrupted = None
-		fold_skip_reason = "no_completed_epoch"
-
-		X_train, y_train, metadata_train = extract_subset(X_raw, y_encoded, metadata, train_indices)
-		X_val, y_val, metadata_val = extract_subset(X_raw, y_encoded, metadata, val_indices)
-		X_test, y_test, metadata_test = extract_subset(X_raw, y_encoded, metadata, test_indices)
-
-		#	-------------------------------------------------------------	#
-		#	Verifica e salvataggio degli indici di split.
-
-		# Verifica della lunghezza dei set risultanti rispetto al dataset originale.
-		if len(X_train) + len(X_val) + len(X_test) != len(X_raw):
-			raise ValueError(
-				"Errore nella verifica degli split: \n"
-				"La somma dei campioni Train, Val e Test non corrisponde al totale!"
-			)
-
-		# Verifica della copertura completa del dataset da parte degli split.
-		all_indices = np.arange(len(X_raw))
-		split_indices = np.concatenate([train_indices, val_indices, test_indices])
-		if not np.array_equal(np.sort(all_indices), np.sort(split_indices)):
-			raise ValueError(
-				"Errore nella verifica degli split: \n"
-				"Gli split non coprono esattamente il dataset originale!"
-			)
-
-		# Verifica dell'allineamento in ciascuno split.
-		# TODO: vedi notebook.
-
-		current_indices ={
-			"train": train_indices,
-			"val": val_indices,
-			"test": test_indices
-		}
-
-		if runtime_config.launch.exec_mode_train:
-			atomic_write(
-				fold_splits_path,
-				lambda stream: np.savez_compressed(stream, **current_indices),
-			)
-
-		else:
-			try:
-				saved_indices = np.load(fold_splits_path, allow_pickle=False)
-				for name, curr in current_indices.items():
-					if not np.array_equal(saved_indices[name], curr):
-						raise ValueError(
-							"Errore nel caricamento degli split: \n"
-							f"Lo split '{name}' in 'fold{fold_index}' non coincide con quello del checkpoint."
-						)
-			except FileNotFoundError:
-				print(
-					"\nErrore nel caricamento degli split: \n"
-					f"File degli split non disponibile: '{fold_splits_path}'. \n"
-					"Non è possibile garantire gli split dell'esperimento originale."
-				)
-
-		del current_indices
-
-		#	------------------------------------------------------------	#
-		#	Estrazione delle lunghezze reali dei flussi (solo per dataset Mirage).
-
-		lengths_train = None
-		lengths_val = None
-		lengths_test = None
-
-		if not runtime_config.flags.is_flowpic:
-			real_lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
-			lengths = np.minimum(real_lengths, session_config.dataset.n_packets)
-			if np.any(lengths < 1):
-				raise ValueError(
-					"Errore nel caricamento del vettore delle lunghezze: \n"
-					"Ogni flusso Mirage deve contenere almeno un pacchetto reale."
-				)
-			
-			lengths_train = lengths[train_indices]
-			lengths_val = lengths[val_indices]
-			lengths_test = lengths[test_indices]
-
-		#	------------------------------------------------------------	#
-		#	Applicazione della strategia di data preprocessing.
-
-		# Costruisce lo scaler utilizzando i dati di training e le lunghezze reali dei flussi.
-		# Recupera lo scaler associato al checkpoint del fold corrente, se disponibile.
-		scaler = build_scaler(X_train, lengths_train, fold_scaler_path)
-
-		X_train = apply_data_preprocessing(X_train, scaler, lengths_train)
-		X_val = apply_data_preprocessing(X_val, scaler, lengths_val)
-		X_test = apply_data_preprocessing(X_test, scaler, lengths_test)
-
-		#	------------------------------------------------------------	#
-		#	Stampa dei risultati.
-
-		if runtime_config.flags.debug:
-			print(f"\nTrain shape: {X_train.shape} ({len(X_train)/len(X_raw):.1%})")
-			print("Head:\n", metadata_train.head())
-			print(f"\nValidation shape: {X_val.shape} ({len(X_val)/len(X_raw):.1%})")
-			print("Head:\n", metadata_val.head())
-			print(f"\nTest shape: {X_test.shape} ({len(X_test)/len(X_raw):.1%})")
-			print("Head:\n", metadata_test.head())
-
-		#	------------------------------------------------------------	#
-		#	Costruzione dell'oggetto Dataset per PyTorch.
-
-		train_dataset = TrafficDataset(
-			X_train, y_train, lengths_train,
-			num_classes, dtype
-		)
-		
-		val_dataset = TrafficDataset(
-			X_val, y_val, lengths_val,
-			num_classes, dtype
-		)
-		
-		test_dataset = TrafficDataset(
-			X_test, y_test, lengths_test,
-			num_classes, dtype
-		)
-
-		#	------------------------------------------------------------	#
-		#	Costruzione dei DataLoader per PyTorch.
-
-		train_loader = DataLoader(
-			train_dataset, session_config.training.batch_size,
-			num_workers=0,
-			shuffle=True, drop_last=True,
-			pin_memory=(device.type == "cuda"),
-		)
-
-		val_loader = DataLoader(
-			val_dataset, session_config.training.batch_size,
-			num_workers=0,
-			shuffle=False, drop_last=False,
-			pin_memory=(device.type == "cuda"),
-		)
-
-		test_loader = DataLoader(
-			test_dataset, session_config.training.batch_size,
-			num_workers=0,
-			shuffle=False, drop_last=False,
-			pin_memory=(device.type == "cuda"),
-		)
-
-		#	------------------------------------------------------------	#
-		#	Verifica della lunghezza dei Loader.
-
-		def check_loader_length(loader, name):
-			if len(loader) == 0:
-				raise ValueError(
-					f"Il DataLoader per {name} è vuoto. "
-					"Controllare la configurazione del dataset."
-				)
-
-			# end
-
-		check_loader_length(train_loader, "il training")
-		check_loader_length(val_loader, "la validazione")
-		check_loader_length(test_loader, "il test")
 
 		#	------------------------------------------------------------	#
 		#	Inizializzazione del modello.
@@ -1278,6 +892,10 @@ def main(terminal_log: TerminalLog):
 		train_history_df = None
 		best_epoch = None
 		best_score = None
+
+		fold_training_seconds = None
+		fold_training_interrupted = None
+		fold_skip_reason = "no_completed_epoch"
 
 		#	------------------------------------------------------------	#
 		#	Valutazione del modello.
@@ -1332,7 +950,7 @@ def main(terminal_log: TerminalLog):
 				raise ValueError("Lo scheduler non è stato creato correttamente.")
 
 			criterion = build_loss_function(
-				y_train, num_classes, device,
+				train_loader.dataset.y, num_classes, device,
 				model.classifier.weight.dtype,
 			)
 			if criterion is None:
@@ -1469,7 +1087,7 @@ def main(terminal_log: TerminalLog):
 		# Keys: [FlowID, Actual, Predicted, Soft-output]
 		test_output = test_model(
 			model, device,
-			test_loader, metadata_test,
+			test_loader,
 			criterion,
 		)
 
@@ -1481,7 +1099,7 @@ def main(terminal_log: TerminalLog):
 				"Ricevuto: " + ", ".join(test_output.predictions.columns)
 			)
 
-		if not np.array_equal(test_output.predictions["Actual"].to_numpy(), y_encoded[test_indices]):
+		if not np.array_equal(test_output.predictions["Actual"].to_numpy(), test_loader.dataset.y):
 			raise ValueError(
 				f"Errore nel calcolo delle predizioni sul Test set per il 'fold{fold_index}': "
 				"Le etichette del Test set non corrispondono a quelle originali."
