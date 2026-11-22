@@ -4,12 +4,929 @@
 
 	---
 
-	Modulo per l'implementazione e gestione del dataset di traffico mobile.
+	Modulo per il caricamento, la conversione e la preparazione dei dataset di traffico di rete mobile utilizzati nel progetto.
+	
+	Raccoglie le funzionalità per caricare le sequenze di pacchetti (dai dataset MIRAGE in formato "pickle") e per generare, salvare o recuperare le corrispondenti rappresentazioni Flowpic (dataset di istogrammi 2D). Gestisce inoltre la codifica delle etichette, il sottocampionamento e la suddivisione dei dati per i protocolli di holdout e cross-validation. Infine, include la classe TrafficDataset, che verifica gli array di feature, etichette ed eventuali lunghezze valide, e li converte in tensori su CPU.
+
+	Nota: la costruzione dei batch è affidata al DataLoader, mentre il trasferimento dei tensori sui dispositivi di esecuzione resta a carico dei cicli di addestramento e valutazione.
 """
 
+#   ########################################################################    #
+#	Librerie
+
 import torch
-from torch.utils.data import Dataset
+import pickle
+import pandas as pd
 import numpy as np
+import matplotlib.pyplot as plt
+from pathlib import Path
+from Source.configuration import SessionConfig, RuntimeConfig
+from Source.utils import custom_tqdm
+from Source.models import get_model_input_shape
+
+from sklearn.preprocessing import LabelEncoder
+from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedKFold
+from torch.utils.data import Dataset
+
+#   ########################################################################    #
+#	Funzioni di utilità
+
+def remove_padding(flow: np.ndarray) -> np.ndarray:
+	"""Rimuove le righe di padding da un flusso.
+
+	Args:
+		flow (np.ndarray): Array 2D contenente le righe dei pacchetti del flusso.
+
+	Returns:
+		np.ndarray: Flusso senza righe di padding.
+		np.ndarray: Array contenente le righe di padding identificate.
+	"""
+
+	# Crea una maschera che salva i metadati dei pacchetti che compaiono prima della prima riga di padding nel flusso.
+	# Usando ".all(axis=1)" si identifica solo le righe interamente a -1, che sono inequivocabilmente padding.
+	padding_mask = (flow == -1).all(axis=1)
+
+	# Si tronca l'array al primo indice di padding trovato.
+	padding_rows = np.where(padding_mask)[0]
+
+	# Se esistono righe di padding, il taglio avviene al primo indice di padding;
+	# altrimenti il flusso è completo (nessun padding) e si conservano tutte le T righe.
+	cutoff = padding_rows[0] if len(padding_rows) > 0 else len(flow)
+	real_rows = flow[:cutoff]
+
+	return real_rows, padding_rows
+
+	# end
+
+def flow_debug(
+		histograms: np.ndarray,
+		metadata: pd.DataFrame,
+		rc: RuntimeConfig,
+	) -> None:
+
+	"""Stampa informazioni di debug sui flussi specificati, se il flag di debug è attivo.
+	Mostra le coordinate degli elementi non nulli, i valori e le statistiche di base
+	come min, max, media, deviazione standard e somma.
+
+	Args:
+		histograms (np.ndarray): Array NumPy contenente gli istogrammi 2D (FlowPic).
+		metadata (pd.DataFrame): DataFrame contenente i metadati dei flussi.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+	"""
+
+	if rc.launch.flows_to_inspect is None:
+		return
+	
+	for fid in rc.launch.flows_to_inspect:
+
+		flow_metadata = metadata.loc[metadata['FlowID'] == fid]
+
+		if flow_metadata.empty:
+			print(f"[DEBUG] Flusso n.{fid} non trovato.")
+			continue
+
+		did = flow_metadata['DatasetID'].values[0]
+		flow = histograms[did][0]
+
+		#   ########################################################    #
+		#	Stampa di shape e metadati del flusso
+
+		print(f"\n[DEBUG] Elaborazione del flusso n.{fid}")
+
+		print(f"\nShape: {histograms[did].shape}")
+		print(f"Metadata:\n{flow_metadata.to_string(index=False)}")
+
+		#   ########################################################    #
+		#	Stampa degli elementi non nulli
+		#	Mostra le coordinate (riga, colonna) e il valore corrispondente.
+
+		rows, cols = np.nonzero(flow)
+		values = flow[rows, cols]
+
+		print("\nCoordinate degli elementi non nulli:")
+		for r, c, v in zip(rows, cols, values):
+			print(f"[{r},{c}] = {v:.8f}", end=" | ")
+		print()
+
+		#   ########################################################    #
+		#	Stampa delle statistiche di base
+
+		print(f"\nMin: {np.min(histograms[did]):.8f}")
+		print(f"Max: {np.max(histograms[did]):.8f}")
+		print(f"Mean: {np.mean(histograms[did]):.8f}")
+		print(f"Std: {np.std(histograms[did]):.8f}")
+		print(f"Sum: {np.sum(histograms[did]):.8f}")
+
+		# end for fid
+
+	# end
+
+def extract_subset(X_raw, y_encoded, metadata, indices):
+	"""Estrae feature, etichette e metadati per gli indici specificati."""
+
+	return (
+		X_raw[indices],
+		y_encoded[indices],
+		metadata.iloc[indices].copy().reset_index(drop=True)
+	)
+
+	# end
+
+#   ########################################################################    #
+#	Caricamento o generazione (opzionale) del dataset.
+#	Generazione delle etichette per le classi del dataset.
+
+def mirage_pickle_converter(
+		sc: SessionConfig,
+		rc: RuntimeConfig,
+	) -> tuple[np.ndarray, pd.DataFrame]:
+	
+	""" Converte un file .pickle di traffico di rete in un dataset
+	adatto all'architettura FlowPic, da utilizzare come input alla CNN.
+
+	## Formato atteso del file .pickle
+	-   PRIMA SCANSIONE
+		Deve contenere una lista di array NumPy con la seguente struttura:
+		- p         : una lista di np.ndarray di lunghezza N.
+		- p[i]      : un np.ndarray di shape (T, 4), di tipo float64, dove T è il numero di pacchetti per flusso.
+		- p[i][j]   : il j-esimo pacchetto dell'i-esimo flusso.
+	-   SECONDA SCANSIONE
+		Deve contenere un array NumPy di shape (N, ) di etichette dei flussi.
+		Ogni etichetta rappresenta il nome dell'applicazione o dell'attività
+		associata al flusso corrispondente.
+
+	## Features per pacchetto
+	- DIR                       : Direzione del pacchetto (0.0 = upstream, 1.0 = downstream).
+	- PL (Packet Length)        : Dimensione del payload IP in byte
+	- WIN (TCP Window Size)     : Dimensione finestra TCP (0.0 per UDP).
+	- IAT (Inter-Arrival Time)  : Tempo tra pacchetti consecutivi in microsecondi.
+
+	Args:
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Returns:
+		numpy.ndarray: Array di shape (N, 1, D, D) contenente gli istogrammi 2D delle sessioni di traffico, dove N è il numero di finestre temporali valide e D è la dimensione dell'istogramma, calcolata in base ai parametri MTU e BIN_SIZE. Restituisce un array vuoto di shape (0, 1, D, D) se nessuna finestra valida viene trovata nel file. \n
+
+		**pd.DataFrame** \n
+		DataFrame contenente i metadati dei flussi validi, con le colonne "FlowID", "DatasetID", "Label".
+	"""
+
+	#   ####################################################################    #
+	#   INIZIALIZZAZIONE
+
+	file_path = Path(f"{sc.dataset.path}/{sc.dataset.name}.pickle")
+	if rc.flags.debug:
+		print(f"[DEBUG] Inizio conversione del file: {file_path}")
+
+	dataset = []
+
+	flow_ids = []
+	dataset_ids = []
+	labels = []
+	real_packets = []
+
+	counter = {
+		# Contatore delle finestre temporali valide.
+		"valid": 0,
+
+		# Contatore delle finestre temporali scartate perché non contengono pacchetti reali (solo padding).
+		"no_real_packets": 0,
+
+		# Contatore delle finestre temporali scartate per durata non valida.
+		"invalid_duration": 0,
+
+		# Contatore delle finestre temporali scartate per numero di pacchetti insufficiente.
+		"insufficient_packets": 0,
+
+		# Contatore delle finestre temporali scartate per dimensione insufficiente.
+		"insufficient_dim": 0,
+
+		# Contatore delle finestre temporali scartate per durata insufficiente.
+		"insufficient_tps": 0
+	}
+
+	min_packets = min_dim = min_duration = None
+	if sc.traffic.filters:
+		# Numero minimo di pacchetti che una finestra deve contenere per essere considerata valida.
+		min_packets = sc.traffic.filters.min_packets
+
+		# Numero minimo di byte che una finestra deve contenere per essere considerata valida.
+		min_dim = sc.traffic.filters.min_dim
+
+		# Durata minima in millisecondi che una finestra deve coprire per essere considerata valida.
+		min_duration = sc.traffic.filters.min_duration
+
+	if rc.flags.debug:
+		print(f"[DEBUG] Parametri di filtro\n")
+		print(f"MIN_PACKETS: {min_packets}" if min_packets is not None else "")
+		print(f"MIN_DIM: {min_dim}" if min_dim is not None else "")
+		print(f"MIN_DURATION: {min_duration}" if min_duration is not None else "")
+		print("\n")
+
+	#   ####################################################################    #
+	#   LETTURA DEL FILE PICKLE
+
+	with open(f"Dataset/{file_path}", 'rb') as file:
+
+		# Il file pickle di un dataset Mirage contiene due oggetti serializzati:
+		# 1. Una lista di array NumPy, dove ogni array rappresenta un flusso di traffico.
+		# 2. Un array NumPy di etichette (nomi delle applicazioni o attività) corrispondenti ai flussi.
+
+		x_raw = pickle.load(file)
+		y_raw = np.array(pickle.load(file))
+
+		#   ################################################################    #
+		#   Recupero dei biflussi selezionati.
+
+		if rc.launch.flows_to_inspect is not None:
+			iterable = (
+				(id, x_raw[id], y_raw[id])
+				for id in rc.launch.flows_to_inspect
+			)
+			total = len(rc.launch.flows_to_inspect)
+		else:
+			iterable = (
+				(id, flow, label)
+				for id, (flow, label)
+				in enumerate(zip(x_raw, y_raw))
+			)
+			total = len(x_raw)
+
+		#   ################################################################    #
+		#   Definizione della barra di avanzamento con tqdm.
+
+		progress = custom_tqdm(
+			iterable,
+			total = total,
+			desc = "Elaborazione flussi",
+			leave = False,
+
+			# Nasconde la barra di avanzamento se il debug è attivo, per evitare output ridondanti.
+			disable = rc.flags.debug_cycle,
+		)
+
+		#   ################################################################    #
+		#   Inizio del ciclo di elaborazione dei flussi.
+
+		for (i, flow, label) in progress:
+
+			#   ############################################################    #
+			#   Stampa un messaggio di debug all'inizio per monitorare l'avanzamento.
+
+			if rc.flags.debug_cycle:
+				print(f"[DEBUG] Elaborazione del flusso n.{i}")
+				print(f"[DEBUG] Etichetta: {label}")
+				print(f"[DEBUG] Numero di pacchetti nel flusso: {flow.shape[0]}\n")
+
+			#   ############################################################    #
+			#   Cancellazione dei pacchetti di padding
+
+			real_rows, padding_rows = remove_padding(flow)
+
+			# Si salta il flusso se non contiene pacchetti reali.
+			if len(real_rows) == 0:
+				counter["no_real_packets"] += 1
+				if rc.flags.debug_cycle:
+					print(f"[DEBUG] Flusso n.{i} scartato: nessun pacchetto reale trovato.")
+				continue
+
+			#   ############################################################    #
+			#   Estrazione dei timestamp e delle dimensioni dei pacchetti
+
+			# Array dei timestamp di arrivo di ciascun pacchetto, espressi in millisecondi assoluti dall'inizio della cattura.
+			# Dato che i timestamp nel dataset grezzo sono in microsecondi, si divide per 1000.0 per ottenere i millisecondi.
+			ts = np.cumsum(real_rows[:, 3], dtype=np.float64) / 1000.0
+
+			# Array delle dimensioni in byte di ciascun pacchetto,
+			# nell'ordine corrispondente ai timestamp.
+			sizes = real_rows[:, 1].astype(int)
+
+			if rc.flags.debug_cycle:
+				print(f"[DEBUG] Timestamp e dimensioni pacchetti:")
+				print(pd.DataFrame({'Size': sizes, 'Timestamp': ts}), "\n")
+
+			#   ############################################################    #
+			#   Applicazione di filtri di qualità.
+
+			if (
+				# I valori dei timestamp devono essere finiti.
+				not np.isfinite(ts).all()
+
+				# I timestamp devono essere in ordine crescente.
+				or np.any(np.diff(ts) < 0)
+			):
+				counter["invalid_duration"] += 1
+				if rc.flags.debug_cycle:
+					print(f"[DEBUG] Flusso n.{i} scartato per durata non valida.")
+				continue
+
+			if min_packets:
+				filter_1 = sizes.shape[0]
+				if filter_1 < min_packets:
+					counter["insufficient_packets"] += 1
+					if rc.flags.debug_cycle:
+						print(f"[DEBUG] Flusso n.{i} scartato per numero pacchetti insufficiente ({filter_1}).")
+					continue
+
+			if min_dim:
+				filter_2 = np.sum(sizes)
+				if filter_2 < min_dim:
+					counter["insufficient_dim"] += 1
+					if rc.flags.debug_cycle:
+						print(f"[DEBUG] Flusso n.{i} scartato per dimensione insufficiente ({filter_2} byte).")
+					continue
+
+			if min_duration:
+				filter_3 = ts[-1] - ts[0]
+				if filter_3 < min_duration:
+					counter["insufficient_tps"] += 1
+					if rc.flags.debug_cycle:
+						print(f"[DEBUG] Flusso n.{i} scartato per durata insufficiente ({filter_3:.4f} millisecondi).")
+					continue
+
+			#   ############################################################    #
+			#   Costruzione dell'istogramma 2D.
+
+			# Aggiungi 'padding_rows' zeri all'inizio di ts e sizes.
+			if len(real_rows) + len(padding_rows) != len(flow):
+				ts = np.pad(ts, (len(padding_rows), 0), mode='constant', constant_values=0.0)
+				sizes = np.pad(sizes, (len(padding_rows), 0), mode='constant', constant_values=0.0)
+
+				if rc.flags.debug_cycle:
+					print(f"[DEBUG] Flusso n.{i} contiene {len(real_rows)} pacchetti reali e {len(padding_rows)} pacchetti di padding.")
+					print(f"[DEBUG] sizes.shape = {sizes.shape}, ts.shape = {ts.shape}")
+				
+				# end if
+
+			if rc.flags.debug_cycle:
+				print(f"[DEBUG] Pacchetti reali del flusso n.{i}:")
+				print(pd.DataFrame(real_rows, columns=['DIR', 'PL', 'TCPWIN', 'IAT']), "\n")
+
+			hist = session_2d_histogram(
+				sizes, ts,
+				sc.traffic.mtu, sc.traffic.bin_size,
+				plot = rc.flags.debug_cycle,
+				title = f"Flusso n.{i} ({label})"
+			)
+
+			#   ########################################################    #
+			#   Aggiunta dell'istogramma al dataset.
+
+			flow_ids.append(i)
+			dataset_ids.append(counter["valid"])
+			labels.append(label)
+			real_packets.append(len(real_rows))
+
+			dataset.append([hist])
+			counter["valid"] += 1
+
+			# end for (i, (flow, label))
+
+		# end open
+	
+	#   ####################################################################    #
+	#   RITORNO DEL DATASET e dei METADATI
+
+	debug_counter = pd.DataFrame(counter, index=["[DEBUG] Conteggio dei pacchetti"]).T
+	if debug_counter is not None and not debug_counter.empty:
+		assert debug_counter.sum().iloc[0] == total, \
+			"[ERROR] Il conteggio dei pacchetti non corrisponde al numero di flussi in input."
+
+	dim = sc.traffic.mtu // sc.traffic.bin_size
+	ret = (np.asarray(dataset, dtype=np.float32) if dataset
+		   else np.empty((0, 1, dim, dim), dtype=np.float32))
+
+	metadata = pd.DataFrame({
+		"FlowID": flow_ids,
+		"DatasetID": dataset_ids,
+		"Label": labels,
+		"RealPackets": real_packets,
+	})
+
+	# Se il flag di debug è attivo, si stampano informazioni dettagliate sui flussi specificati.
+	if rc.flags.debug:
+		print(f"\n[DEBUG] Conversione completata.")
+		print(debug_counter)
+		print(f"\n[DEBUG] Numero totale di flussi nel file: {len(x_raw)}")
+		print(f"[DEBUG] Percentuale di finestre temporali valide: {counter['valid']}/{len(x_raw)} = {counter['valid']/len(x_raw) * 100:.2f}%")
+		print(f"[DEBUG] Dimensione del dataset risultante: {ret.shape}")
+
+		flow_debug(ret, metadata, rc)
+
+		# end if
+
+	return ret, metadata
+
+	# end
+
+def session_2d_histogram(
+		sizes, ts,
+		mtu: int,
+		bin_size: int,
+		plot: bool = False,
+		title: str = None,
+	):
+	""" È la funzione chiave che costruisce un FlowPic, cioè un istogramma
+	2D che rappresenta la distribuzione spazio-temporale dei pacchetti
+	di una finestra di traffico di rete.
+
+	- L'asse X rappresenta il tempo normalizzato nell'intervallo [0, mtu].
+	- L'asse Y rappresenta la dimensione dei pacchetti in byte, da 0 a mtu.
+	- La cella H[i_size, i_time] è la frequenza relativa dei pacchetti nel bin spazio-temporale corrispondente. Per un istogramma non vuoto, la somma degli elementi è 1.
+
+	Args:
+		sizes (numpy.ndarray): Array 1D delle dimensioni in byte dei pacchetti, allineato per indice con ts: cioè, sizes[i] è la dimensione del pacchetto ts[i]. Shape: (N,).
+		ts (numpy.ndarray): Array 1D dei timestamp di arrivo dei pacchetti, espressi in millisecondi relativi all'inizio della finestra. Shape: (N,).
+		mtu (int): Maximum Transmission Unit (Ethernet).
+		bin_size (int): Ampiezza di ciascun bin: byte sull'asse Y, unità normalizzate sull'asse X dell'istogramma 2D.
+		plot (bool, optional): Se True, visualizza l'istogramma con matplotlib usando una colormap binaria (cioè, bianco se 0 pacchetti, nero se 1+ pacchetti). Defaults to False.
+		title (str, optional): Titolo della finestra di traffico, usato per il plot. Defaults to None.
+
+	Returns:
+		numpy.ndarray: Matrice 2D di shape (D, D) e dtype float32. La dimensione D è calcolata in base ai parametri MTU e BIN_SIZE.
+	"""
+
+	#   ####################################################################    #
+	#   Inizializzazione e controllo di validità degli argomenti.
+
+	sizes = np.asarray(sizes, np.float32)
+	ts = np.asarray(ts, np.float32)
+
+	if (sizes.ndim != 1 or ts.ndim != 1) or (sizes.shape != ts.shape or sizes.size == 0):
+		raise ValueError(
+			"Errore nel caricamento dei dati: \n"
+			"'sizes' e 'ts' devono essere vettori 1D non vuoti e allineati."
+		)
+	
+	if not np.isfinite(sizes).all() or not np.isfinite(ts).all():
+		raise ValueError(
+			"Errore nel caricamento dei dati: \n"
+			"'sizes' e 'ts' devono contenere solo valori finiti."
+		)
+	
+	if np.any(np.diff(ts) < 0):
+		raise ValueError(
+			"Errore nel caricamento di 'ts': \n"
+			"I timestamp devono essere non decrescenti."
+		)
+	
+	if np.any((sizes < 0) | (sizes > mtu)):
+		raise ValueError(
+			"Errore nel caricamento di 'sizes': \n"
+			"Trovati valori al di fuori dell'intervallo [0, MTU]."
+		)
+
+	#   ####################################################################    #
+	#   Costruzione del FlowPic (istogramma 2D dei pacchetti).
+	
+	duration = ts[-1] - ts[0]
+	ts_norm = np.zeros_like(ts) if duration == 0 else (ts - ts[0]) / duration * mtu
+	edges = np.arange(0, mtu + 1, bin_size)
+
+	H, _, _ = np.histogram2d(
+
+		# Gli assi X e Y dell'istogramma 2D rappresentano rispettivamente le
+		# dimensioni dei pacchetti e il tempo normalizzato.
+		sizes,
+		ts_norm,
+
+		# Costruisce una griglia di bins per l'istogramma 2D.
+		# Fissa esplicitamente i limiti dei bin a [0, MTU] su entrambi gli assi.
+		# Senza questo parametro il calcolo dei limiti dipende dai valori
+		# min/max dei dati, portando a risultati incoerenti tra dataset
+		# e istogramma.
+		bins=(edges, edges),
+	)
+
+	#   ####################################################################    #
+	#   Normalizzazione rispetto al numero di pacchetti.
+	#   Normalizza l'istogramma in modo che la somma di tutti i pixel sia 1.
+
+	if H.sum() > 0:
+		H = H / H.sum()
+
+	#   ####################################################################    #
+	#   Visualizzazione opzionale dell'istogramma.
+
+	if plot:
+
+		H_plot = H
+
+		plt.pcolormesh(
+			# Costruisce la griglia di coordinate per il plot.
+			np.linspace(0, mtu, H_plot.shape[1] + 1),
+			np.linspace(0, mtu, H_plot.shape[0] + 1),
+
+			# L'array 2D da visualizzare, convertito in uint8 per ridurre l'uso di memoria. Sono rappresentati solo le celle contenenti almeno un pacchetto.
+			(H_plot > 0).astype(np.uint8),
+
+			# Imposta la colormap binaria inversa (bianco = 0 pacchetti, nero = 1+ pacchetti) e i limiti di visualizzazione.
+			cmap='binary_r',
+			vmin=0, vmax=1
+		)
+
+		if title is not None:
+			plt.title(f"FlowPic - {title}")
+		else:
+			plt.title("FlowPic")
+
+		plt.xlim(0, mtu)
+		plt.xlabel(f"Tempo normalizzato [0 - {mtu}]")
+		plt.ylim(0, mtu)
+		plt.ylabel(f"PL (Packet Length) [Byte]")
+		plt.set_cmap('binary')
+
+		plt.show()
+
+	#   ####################################################################    #
+	#   Ritorno della matrice 2D normalizzata.
+
+	# Converte i conteggi in numeri a virgola mobile a 32 bit per ridurre
+	# l'uso di memoria, dato che i valori sono normalizzati tra 0 e 1.
+	return H.astype(np.float32)
+
+	# end
+
+def load_dataset(
+		dataset_path: Path,
+		sc: SessionConfig,
+		rc: RuntimeConfig,
+	) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+	"""Carica il dataset dal file PICKLE specificato.
+
+	Se il flag `is_flowpic` è impostato su True nella configurazione della sessione, questa funzione dovrebbe caricare il dataset FlowPic precomputato dal file .npz corrispondente.
+
+	Args:
+		dataset_path (Path): Percorso del dataset da caricare.
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+	
+	Returns:
+		tuple[np.ndarray, np.ndarray, pd.DataFrame]: Una tupla contenente i dati dei flussi (X_raw), le etichette (y_raw) e i relativi metadati.
+	"""
+
+	#	################################################################	#
+	#	Verifica dei parametri
+
+	if not isinstance(dataset_path, Path):
+		raise ValueError(
+			"Errore nel caricamento del dataset. \n"
+			f"Il percorso del dataset non è un oggetto Path valido. \n"
+			f"Ricevuto: '{type(dataset_path)}'"
+		)
+
+	if not dataset_path.exists():
+		raise ValueError(
+			"Errore nel caricamento del dataset. \n"
+			f"Il percorso del dataset non esiste."
+			f"Ricevuto: '{dataset_path}'"
+		)
+
+	if not dataset_path.is_dir():
+		raise ValueError(
+			"Errore nel caricamento del dataset. \n"
+			f"Il percorso del dataset non è una directory. \n"
+			f"Ricevuto: '{dataset_path}'"
+		)
+
+	#	################################################################	#
+	#	Elaborazione del dataset in formato MIRAGE (sequenza di pacchetti).
+
+	if not rc.flags.is_flowpic:
+
+		pickle_path = dataset_path / f"{sc.dataset.name}.pickle"
+
+		# Il file pickle contiene due oggetti salvati in sequenza:
+		# 1. X_raw : i dati numerici dei flussi di traffico, in formato numpy array.
+		# 2. y_raw : le etichette corrispondenti ai flussi.
+		# Ogni chiamata a pickle.load() legge il successivo oggetto nel file.
+		with open(pickle_path, "rb") as f:
+			X_raw = np.array(pickle.load(f), dtype=np.float32)
+			y_raw = np.array(pickle.load(f))
+
+		print(f"\nCaricato dataset (shape={X_raw.shape}) da: {pickle_path}")
+
+		metadata = pd.DataFrame({
+			"FlowID": np.arange(len(X_raw)),
+			"DatasetID": np.arange(len(X_raw)),
+			"Label": y_raw,
+			"RealPackets": np.array([len(remove_padding(flow)[0]) for flow in X_raw]),
+		})
+
+		# # Caricamento dei metadati in formato CSV.
+		# metadata_flowpic = pd.read_csv("/Users/mgcarofano/Documents/Magistrale UNINA/QML-for-Traffic-Classification/Dataset/flowpic/2019/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata.csv")
+
+		# assert metadata.shape == metadata_flowpic.shape, \
+		# 	"I metadati non hanno la stessa forma." \
+		# 	f"Mirage: {metadata.shape}, Flowpic: {metadata_flowpic.shape}"
+		# diff = metadata.compare(
+		# 	metadata_flowpic,
+		# 	result_names=("metadata", "metadata_flowpic"),
+		# )
+
+		# print(f"Numero di righe diverse: {len(diff)}")
+		# print(diff)
+
+	#	################################################################	#
+	#	Elaborazione del dataset in formato FLOWPIC (istogrammi 2D).
+
+	elif rc.flags.is_flowpic:
+
+		npz_path = dataset_path / f"{sc.dataset.name}.npz"
+		meta_path = dataset_path / f"{sc.dataset.name}.csv"
+
+		if not npz_path.is_file() or not meta_path.is_file():
+			# Se i file precomputati non esistono, vengono generati utilizzando mirage_pickle_converter().
+			histograms, metadata = mirage_pickle_converter(sc, rc)
+
+			# Salvataggio degli istogrammi 2D FlowPic in formato NumPy.
+			np.savez_compressed(npz_path, data=histograms)
+			print(f"\nSalvato dataset (shape={histograms.shape}) in: {npz_path}")
+
+			# Salvataggio dei metadati in formato CSV.
+			metadata.to_csv(
+				meta_path,
+				index=False,
+				lineterminator="\n",
+			)
+			print(f"Salvati metadati (di {len(metadata)} righe) in: {meta_path} ")
+
+		else:
+			# Caricamento degli istogrammi 2D FlowPic precomputati.
+			with np.load(npz_path, allow_pickle=False) as archive:
+				histograms = archive["data"].astype(np.float32, copy=False)
+			print(f"\nCaricato dataset (shape={histograms.shape}) da: {npz_path}")
+
+			# Caricamento dei metadati in formato CSV.
+			metadata = pd.read_csv(meta_path)
+			print(f"Caricati metadati (di {len(metadata)} righe) da: {meta_path} ")
+
+		# # Prima di procedere con split/training, si verifica che gli istogrammi e i metadati siano allineati.
+		# if histograms.shape[0] != len(metadata):
+		# 	raise ValueError("Disallineamento tra istogrammi e metadati!")
+
+		X_raw = histograms
+		y_raw = metadata["Label"].values
+
+	# end if is_flowpic
+
+	#	################################################################	#
+	#	Verifica della correttezza dei dati e dei metadati.
+
+	if len(X_raw) == 0 or len(y_raw) == 0:
+		raise ValueError("Errore nel caricamento del dataset: nessun campione disponibile.")
+
+	height, width = get_model_input_shape(sc, rc)
+
+	if not rc.flags.is_flowpic:
+		expected = (height, width)
+		if X_raw.ndim != 3 or X_raw.shape[2] != width or X_raw.shape[1] < height:
+			raise ValueError(
+				"Formato del dataset Mirage non valido. \n"
+				f"Atteso: (N, T >= {expected}), "
+				f"Ricevuto: {X_raw.shape}."
+			)
+		
+		X_raw = np.ascontiguousarray(X_raw[:, :height, :], dtype=np.float32)
+		if not np.isfinite(X_raw).all():
+			raise ValueError("Errore nel calcolo del dataset Mirage: valori non finiti.")
+		
+	elif rc.flags.is_flowpic:
+		expected = (1, height, width)
+		if X_raw.ndim != 4 or tuple(X_raw.shape[1:]) != expected:
+			raise ValueError(
+				"Formato del dataset Flowpic non valido. \n"
+				f"Atteso: (N, {expected}), "
+				f"Ricevuto: {X_raw.shape}."
+			)
+		
+		if not np.isfinite(X_raw).all() or np.any(X_raw < 0):
+			raise ValueError("Errore nel calcolo del dataset Flowpic: valori non finiti o negativi.")
+
+		# end if
+
+	return X_raw, y_raw, metadata
+
+	# end
+
+def encode_labels(X_raw, y_raw, reference_labels_path=None) -> tuple:
+	"""Codifica le etichette del dataset utilizzando LabelEncoder.
+
+	Args:
+		X_raw (array-like): Array contenente i dati grezzi del dataset.
+		y_raw (array-like): Array contenente le etichette grezze del dataset.
+		reference_labels_path (str, optional): Percorso del file JSON contenente la mappatura di riferimento delle etichette. Default è None.
+
+	Raises:
+		ValueError: Se le etichette del dataset non corrispondono a quelle salvate nella configurazione.
+
+	Returns:
+		tuple: L'array completo delle etichette codificate e un dizionario che mappa in modo univoco le etichette originali.
+	"""
+
+	#	################################################################	#
+	#	Creazione della mappatura delle etichette.
+
+	le = LabelEncoder()
+
+	y_encoded = le.fit_transform(y_raw)
+	ordinal_classes = np.unique(y_encoded)
+	labels_map = {}
+	for l, c in zip(ordinal_classes, le.inverse_transform(ordinal_classes)):
+		labels_map[int(l)] = c.item() if isinstance(c, np.generic) else c
+
+	#	################################################################	#
+	#	Confronto con la mappatura di riferimento, se disponibile.
+
+	if reference_labels_path is not None:
+		import json
+
+		if Path(reference_labels_path).is_file():
+			with Path(reference_labels_path).open(encoding="utf-8") as stream:
+				config_labels_map = json.load(stream)
+
+			# Le chiavi lette da JSON sono stringhe. Vengono prima convertite per essere confrontate.
+			config_labels_map = {int(key): value for key, value in config_labels_map.items()}
+			if config_labels_map != labels_map:
+				raise ValueError(
+					"Le etichette del dataset non corrispondono a quelle salvate nella configurazione. \n"
+					f"Atteso: {len(config_labels_map)} etichette. \n{sorted(config_labels_map.values())} \n"
+					f"Ricevuto: {len(labels_map)} etichette. \n{sorted(labels_map.values())}"
+				)
+
+		else:
+			print("Mappatura originale assente: etichette ricostruite dal dataset corrente.")
+
+		# end if
+
+	#	################################################################	#
+	#	Verifica e ritorno delle etichette codificate.
+
+	if len(X_raw) != len(y_encoded):
+		raise ValueError("Disallineamento tra dati e etichette!")
+
+	return y_encoded, labels_map
+
+	# end
+
+#	####################################################################	#
+#	Implementazione della K-fold cross-validation.
+#	Creazione dei percorsi dei file di output.
+
+def reduce_dataset(
+		X_raw, y_encoded, metadata,
+		sc: SessionConfig,
+		rc: RuntimeConfig
+	) -> tuple:
+	"""Riduce il dataset in base ai parametri della sessione corrente.
+
+	Args:
+		X_raw (array-like): Array contenente i dati grezzi del dataset.
+		y_encoded (array-like): Array contenente le etichette codificate del dataset.
+		metadata (DataFrame): DataFrame contenente i metadati associati ai campioni del dataset.
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Returns:
+		tuple: Una tupla contenente i tre input ridotti, se la configurazione lo richiede. Altrimenti, restituisce gli input originali.
+	"""
+
+	# Se il rapporto di sub-sampling è inferiore a 1.0, si riduce il dataset di conseguenza.
+	if sc.kfold.sub_sample_ratio < 1.0 and len(X_raw) > 0:
+		selected_indices, _ = train_test_split(
+			np.arange(len(X_raw)),
+			train_size=sc.kfold.sub_sample_ratio,
+			stratify=y_encoded,
+			random_state=rc.launch.random_seed
+		)
+
+		X_raw, y_encoded, metadata = extract_subset(X_raw, y_encoded, metadata, selected_indices)
+
+		if len(X_raw) != len(y_encoded) or len(X_raw) != len(metadata):
+			raise ValueError("Disallineamento dopo la riduzione del dataset!")
+
+		# end if SUB_SAMPLE_RATIO
+
+	return X_raw, y_encoded, metadata
+
+	# end
+
+def split_dataset(
+		X_raw, y_encoded,
+		sc: SessionConfig,
+		rc: RuntimeConfig
+	) -> list:
+	"""Suddivide il dataset in folds per la K-fold cross-validation.
+
+	Args:
+		X_raw (array-like): Array contenente i dati grezzi del dataset.
+		y_encoded (array-like): Array contenente le etichette codificate del dataset.
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Returns:
+		list: Una lista contenente le suddivisioni del dataset in folds.
+	"""
+
+	#	################################################################	#
+	#	Verifica dei parametri
+
+	if sc.kfold.test_folds > len(X_raw):
+		raise ValueError("Il numero di folds non può superare il numero di campioni nel dataset!")
+
+	#	################################################################	#
+	#	CASO SPECIALE: unico fold
+
+	# Nel caso in cui si vuole una singola iterazione, si restituisce l'intero dataset come unico fold. Si effettua comunque la separazione in una porzione temporanea e una porzione dedicata al Test.
+	if sc.kfold.test_folds == 1:
+
+		if sc.kfold.test_ratio is None:
+			raise ValueError("La dimensione del test set deve essere specificata quando si utilizza un unico fold.")
+
+		train_indices, test_indices = train_test_split(
+			np.arange(len(X_raw)),
+			test_size=sc.kfold.test_ratio,
+			stratify=y_encoded,
+			random_state=rc.launch.random_seed
+		)
+
+		return [(train_indices, test_indices)]
+
+	#	################################################################	#
+	#	Suddivisione del dataset in folds.
+
+	skf = StratifiedKFold(
+		n_splits = sc.kfold.test_folds,
+		shuffle = True,
+		random_state = rc.launch.random_seed
+	)
+
+	return list(skf.split(X_raw, y_encoded))
+
+	# end
+
+def split_train_val(
+		x_temp, y_temp,
+		sc: SessionConfig,
+		rc: RuntimeConfig,
+	) -> tuple[np.ndarray, np.ndarray]:
+	"""Suddivide il dataset temporaneo per il training in Train e Validation in base ai parametri della sessione corrente.
+
+	Args:
+		x_temp (np.ndarray): Array contenente gli indici di training temporanei.
+		y_temp (np.ndarray): Array contenente le etichette codificate corrispondenti agli indici di training temporanei.
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Returns:
+		tuple: Una tupla contenente gli indici di training e validation suddivisi.
+	"""
+
+	#	################################################################	#
+	#	Suddivisione del dataset in Train e Validation.
+
+	val_fraction_of_temp = sc.kfold.val_ratio / (sc.kfold.train_ratio + sc.kfold.val_ratio)
+	train_indices, val_indices = train_test_split(
+		x_temp,
+		test_size=val_fraction_of_temp,
+		stratify=y_temp,
+		random_state=rc.launch.random_seed
+	)
+
+	train_indices = np.asarray(train_indices, dtype=np.int64)
+	val_indices = np.asarray(val_indices, dtype=np.int64)
+
+	return train_indices, val_indices
+
+	# end
+
+def get_fold_directory(output_dir: Path, fold_index: int, sc: SessionConfig) -> Path:
+	"""Crea e restituisce il percorso della directory dei risultati per il fold selezionato in modalità di addestramento.
+
+	Args:
+		output_dir (Path): Directory di output principale.
+		fold_index (int): Indice del fold selezionato.
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+
+	Returns:
+		Path: Percorso della directory dei risultati per il fold selezionato.
+	"""
+
+	if not 0 <= fold_index < sc.kfold.test_folds:
+		raise ValueError(
+			"Indice del fold non valido. \n"
+			f"Atteso: [0, {sc.kfold.test_folds -1}], "
+			f"Ricevuto: {fold_index}"
+		)
+
+	return output_dir / f"fold{fold_index}"
+
+	# end
+
+#   ########################################################################    #
+#	Dataset per la gestione del traffico di rete mobile.
 
 class TrafficDataset(Dataset):
 	"""Dataset di traffico mobile con feature ed etichette memorizzate in CPU. Verifica gli array di feature e etichette, li converte in tensori mantenuti sulla CPU e applica, se indicata, una trasformazione a ciascun campione.

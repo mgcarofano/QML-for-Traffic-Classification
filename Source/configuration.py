@@ -957,7 +957,7 @@ class QuantumConfig:
 			f"[QUANTUM] Layers: {self.q_layers}" \
 			f" | Simulator: {self.simulator}" \
 			f" | Qubits: {self.n_qubits}" \
-			f" | Shots: {self.n_shots}\n"
+			f" | Shots: {self.n_shots}"
 
 		# end
 

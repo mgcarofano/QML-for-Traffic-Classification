@@ -27,21 +27,22 @@ from Source.utils import \
 
 # Dataset loading and manipulation
 import numpy as np
-import os
 import pandas as pd
 from pathlib import Path
 import pickle
-from Source.traffic_converter import \
-	get_flowpic_dir, \
-	mirage_pickle_converter, \
-	remove_padding
-from Source.traffic_dataset import TrafficDataset
 from torch.utils.data import DataLoader
+from Source.traffic_dataset import TrafficDataset
+from Source.traffic_dataset import \
+	load_dataset, \
+	encode_labels, \
+	reduce_dataset, \
+	split_dataset, \
+	split_train_val, \
+	get_fold_directory, \
+	extract_subset
 
 # Preprocessing
-from sklearn.preprocessing import LabelEncoder, MinMaxScaler, FunctionTransformer
-from sklearn.model_selection import train_test_split
-from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import MinMaxScaler, FunctionTransformer
 
 # Machine Learning and Quantum ML
 import torch
@@ -69,7 +70,6 @@ from sklearn.metrics import \
 
 # More libraries and utilities
 from datetime import datetime
-import json
 import random
 import re
 import time
@@ -83,6 +83,37 @@ from Source.utils import \
 
 #	####################################################################	#
 #	Calcolo dei parametri di esecuzione.
+
+def get_flowpic_dir() -> Path:
+	""" Sostituisce il nome 'flowpic' al posto di 'mirage' nel percorso del dataset. """
+
+	from dataclasses import asdict
+
+	p = Path(session_config.dataset.path)
+	parts = p.parts
+
+	if "mirage" not in parts:
+		raise ValueError(
+			f"Il percorso '{session_config.dataset.path}' non contiene la cartella 'mirage'.\n"
+			"Assicurati di fornire un percorso valido che contenga 'mirage'."
+		)
+
+	idx = parts.index("mirage")
+	new_parts = list(parts)
+	new_parts[idx] = "flowpic"
+
+	filters_parts = "-".join(
+		f"{k}{v}"
+		for k, v
+		in asdict(session_config.traffic.filters).items()
+		if v is not None
+	)
+
+	geometry = f"mtu{session_config.traffic.mtu}-bin{session_config.traffic.bin_size}"
+
+	return Path(*new_parts, geometry, filters_parts)
+
+	# end
 
 def allocate_session(start_time: int, results_dir="Results") -> tuple[str, Path]:
 	"""Determina il nome e il percorso dei risultati per la sessione corrente: a partire dall'orario di lancio, per iniziare un nuovo esperimento; oppure da una sessione esistente specificata nel file di configurazione, generando un nuovo identificativo con un suffisso di versione.
@@ -106,7 +137,7 @@ def allocate_session(start_time: int, results_dir="Results") -> tuple[str, Path]
 	dataset_dir_str = str(
 		session_config.dataset.path 
 		if not runtime_config.flags.is_flowpic 
-		else get_flowpic_dir(session_config)
+		else get_flowpic_dir()
 	).replace('/', '-')
 
 	# Directory principale per i risultati.
@@ -175,7 +206,7 @@ def allocate_session(start_time: int, results_dir="Results") -> tuple[str, Path]
 	
 	destination = root / Path(
 		f"{dataset_dir_str}/"
-		f"Sample{session_config.kfold.sub_sample_ratio * 100:g}%/"
+		f"sample{session_config.kfold.sub_sample_ratio * 100:g}/"
 		f"{session_config.model.name}/"
 		f"{session_id}"
 	)
@@ -272,361 +303,6 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 
 	# Restituisce la directory dei checkpoint se i controlli precedenti sono stati superati.
 	return checkpoint_dir, list(skipped_folds)
-
-	# end
-
-#	####################################################################	#
-#	Caricamento o generazione (opzionale) del dataset.
-
-def load_dataset() -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-	"""Carica il dataset dal file PICKLE specificato.
-
-	Se il flag `is_flowpic` è impostato su True nella configurazione della sessione,
-	questa funzione dovrebbe caricare il dataset FlowPic precomputato dal file .npz corrispondente.
-
-	Returns:
-		tuple[np.ndarray, np.ndarray, pd.DataFrame]: Una tupla contenente i dati dei flussi (X_raw), le etichette (y_raw) e i relativi metadati.
-	"""
-
-	#	################################################################	#
-	#	Inizializzazione.
-
-	dataset_path = Path(f"Dataset/{session_config.dataset.path}/{session_config.dataset.name}")
-
-	#	################################################################	#
-	#	Elaborazione del dataset in formato MIRAGE (sequenza di pacchetti).
-
-	if not runtime_config.flags.is_flowpic:
-
-		# Il file pickle contiene due oggetti salvati in sequenza:
-		# 1. X_raw : i dati numerici dei flussi di traffico, in formato numpy array.
-		# 2. y_raw : le etichette corrispondenti ai flussi.
-		# Ogni chiamata a pickle.load() legge il successivo oggetto nel file.
-		with open(dataset_path.with_suffix(".pickle"), "rb") as f:
-			X_raw = np.array(pickle.load(f), dtype=np.float32)
-			y_raw = np.array(pickle.load(f))
-
-		print(f"\nCaricato dataset (shape={X_raw.shape}) da: {dataset_path}")
-
-		metadata = pd.DataFrame({
-			"FlowID": np.arange(len(X_raw)),
-			"DatasetID": np.arange(len(X_raw)),
-			"Label": y_raw,
-			"RealPackets": np.array([len(remove_padding(flow)[0]) for flow in X_raw]),
-		})
-
-		# # Caricamento dei metadati in formato CSV.
-		# metadata_flowpic = pd.read_csv("/Users/mgcarofano/Documents/Magistrale UNINA/QML-for-Traffic-Classification/Dataset/flowpic/2019/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata.csv")
-
-		# assert metadata.shape == metadata_flowpic.shape, \
-		# 	"I metadati non hanno la stessa forma." \
-		# 	f"Mirage: {metadata.shape}, Flowpic: {metadata_flowpic.shape}"
-		# diff = metadata.compare(
-		# 	metadata_flowpic,
-		# 	result_names=("metadata", "metadata_flowpic"),
-		# )
-
-		# print(f"Numero di righe diverse: {len(diff)}")
-		# print(diff)
-
-	#	################################################################	#
-	#	Elaborazione del dataset in formato FLOWPIC (istogrammi 2D).
-
-	elif runtime_config.flags.is_flowpic:
-
-		flowpics_dir = Path("Dataset") / get_flowpic_dir(session_config)
-		flowpics_dir.mkdir(parents=True, exist_ok=True)
-
-		npz_path = flowpics_dir / f"{session_config.dataset.name}.npz"
-		meta_path = flowpics_dir / f"{session_config.dataset.name}.csv"
-
-		if not npz_path.is_file() or not meta_path.is_file():
-			# Se i file precomputati non esistono, vengono generati utilizzando mirage_pickle_converter().
-			histograms, metadata = mirage_pickle_converter(session_config, runtime_config)
-
-			# Salvataggio degli istogrammi 2D FlowPic in formato NumPy.
-			np.savez_compressed(npz_path, data=histograms)
-			print(f"\nSalvato dataset (shape={histograms.shape}) in: {npz_path}")
-
-			# Salvataggio dei metadati in formato CSV.
-			metadata.to_csv(
-				meta_path,
-				index=False,
-				lineterminator="\n",
-			)
-			print(f"Salvati metadati (di {len(metadata)} righe) in: {meta_path} ")
-
-		else:
-			# Caricamento degli istogrammi 2D FlowPic precomputati.
-			with np.load(npz_path, allow_pickle=False) as archive:
-				histograms = archive["data"].astype(np.float32, copy=False)
-			print(f"\nCaricato dataset (shape={histograms.shape}) da: {npz_path}")
-
-			# Caricamento dei metadati in formato CSV.
-			metadata = pd.read_csv(meta_path)
-			print(f"Caricati metadati (di {len(metadata)} righe) da: {meta_path} ")
-
-		# # Prima di procedere con split/training, si verifica che gli istogrammi e i metadati siano allineati.
-		# if histograms.shape[0] != len(metadata):
-		# 	raise ValueError("Disallineamento tra istogrammi e metadati!")
-
-		X_raw = histograms
-		y_raw = metadata["Label"].values
-
-	# end if is_flowpic
-
-	#	################################################################	#
-	#	Verifica della correttezza dei dati e dei metadati.
-
-	if len(X_raw) == 0 or len(y_raw) == 0:
-		raise ValueError("Errore nel caricamento del dataset: nessun campione disponibile.")
-
-	height, width = get_model_input_shape(session_config, runtime_config)
-
-	if not runtime_config.flags.is_flowpic:
-		expected = (height, width)
-		if X_raw.ndim != 3 or X_raw.shape[2] != width or X_raw.shape[1] < height:
-			raise ValueError(
-				"Formato del dataset Mirage non valido. \n"
-				f"Atteso: (N, T >= {expected}), "
-				f"Ricevuto: {X_raw.shape}."
-			)
-		
-		X_raw = np.ascontiguousarray(X_raw[:, :height, :], dtype=np.float32)
-		if not np.isfinite(X_raw).all():
-			raise ValueError("Errore nel calcolo del dataset Mirage: valori non finiti.")
-		
-	elif runtime_config.flags.is_flowpic:
-		expected = (1, height, width)
-		if X_raw.ndim != 4 or tuple(X_raw.shape[1:]) != expected:
-			raise ValueError(
-				"Formato del dataset Flowpic non valido. \n"
-				f"Atteso: (N, {expected}), "
-				f"Ricevuto: {X_raw.shape}."
-			)
-		
-		if not np.isfinite(X_raw).all() or np.any(X_raw < 0):
-			raise ValueError("Errore nel calcolo del dataset Flowpic: valori non finiti o negativi.")
-
-		# end if
-
-	return X_raw, y_raw, metadata
-
-	# end
-
-#	####################################################################	#
-#	Generazione delle etichette per le classi del dataset.
-
-def encode_labels(X_raw, y_raw, labels_map_path, reference_labels_path=None):
-	"""Codifica le etichette del dataset utilizzando LabelEncoder.
-
-	Args:
-		X_raw (array-like): Array contenente i dati grezzi del dataset.
-		y_raw (array-like): Array contenente le etichette grezze del dataset.
-		labels_map_path (str): Percorso del file JSON in cui salvare o leggere la mappatura delle etichette.
-		reference_labels_path (str, optional): Percorso del file JSON contenente la mappatura di riferimento delle etichette. Default è None.
-
-	Raises:
-		ValueError: Se le etichette del dataset non corrispondono a quelle salvate nella configurazione.
-
-	Returns:
-		tuple: L'array completo delle etichette codificate e un dizionario che mappa in modo univoco le etichette originali.
-	"""
-
-	#	################################################################	#
-	#	Creazione della mappatura delle etichette.
-
-	le = LabelEncoder()
-
-	y_encoded = le.fit_transform(y_raw)
-	ordinal_classes = np.unique(y_encoded)
-	labels_map = {}
-	for l, c in zip(ordinal_classes, le.inverse_transform(ordinal_classes)):
-		labels_map[int(l)] = c.item() if isinstance(c, np.generic) else c
-
-	#	################################################################	#
-	#	Confronto con la mappatura di riferimento, se disponibile.
-
-	if reference_labels_path is not None:
-
-		if Path(reference_labels_path).is_file():
-			with Path(reference_labels_path).open(encoding="utf-8") as stream:
-				config_labels_map = json.load(stream)
-
-			# Le chiavi lette da JSON sono stringhe. Vengono prima convertite per essere confrontate.
-			config_labels_map = {int(key): value for key, value in config_labels_map.items()}
-			if config_labels_map != labels_map:
-				raise ValueError(
-					"Le etichette del dataset non corrispondono a quelle salvate nella configurazione. \n"
-					f"Atteso: {len(config_labels_map)} etichette. \n{sorted(config_labels_map.values())} \n"
-					f"Ricevuto: {len(labels_map)} etichette. \n{sorted(labels_map.values())}"
-				)
-
-		else:
-			print("Mappatura originale assente: etichette ricostruite dal dataset corrente.")
-
-		# end if
-
-	#	################################################################	#
-	#	Verifica e ritorno delle etichette codificate.
-
-	if runtime_config.launch.exec_mode_train or runtime_config.flags.save_output:
-		atomic_dump_json(labels_map_path, labels_map)
-
-	if len(X_raw) != len(y_encoded):
-		raise ValueError("Disallineamento tra dati e etichette!")
-
-	return y_encoded, labels_map
-
-	# end
-
-#	####################################################################	#
-#	Implementazione della K-fold cross-validation.
-
-def reduce_dataset(X_raw, y_encoded, metadata) -> tuple:
-	"""Riduce il dataset in base ai parametri della sessione corrente.
-
-	Args:
-		X_raw (array-like): Array contenente i dati grezzi del dataset.
-		y_encoded (array-like): Array contenente le etichette codificate del dataset.
-		metadata (DataFrame): DataFrame contenente i metadati associati ai campioni del dataset.
-
-	Returns:
-		tuple: Una tupla contenente i tre input ridotti, se la configurazione lo richiede. Altrimenti, restituisce gli input originali.
-	"""
-
-	# Se il rapporto di sub-sampling è inferiore a 1.0, si riduce il dataset di conseguenza.
-	if session_config.kfold.sub_sample_ratio < 1.0 and len(X_raw) > 0:
-		selected_indices, _ = train_test_split(
-			np.arange(len(X_raw)),
-			train_size=session_config.kfold.sub_sample_ratio,
-			stratify=y_encoded,
-			random_state=runtime_config.launch.random_seed
-		)
-
-		X_raw = X_raw[selected_indices]
-		y_encoded = y_encoded[selected_indices]
-		metadata = metadata.iloc[selected_indices].copy().reset_index(drop=True)
-
-		if len(X_raw) != len(y_encoded) or len(X_raw) != len(metadata):
-			raise ValueError("Disallineamento dopo la riduzione del dataset!")
-
-		# end if SUB_SAMPLE_RATIO
-
-	return X_raw, y_encoded, metadata
-
-	# end
-
-def split_dataset(X_raw, y_encoded) -> list:
-	"""Suddivide il dataset in folds per la K-fold cross-validation.
-
-	Args:
-		X_raw (array-like): Array contenente i dati grezzi del dataset.
-		y_encoded (array-like): Array contenente le etichette codificate del dataset.
-
-	Returns:
-		list: Una lista contenente le suddivisioni del dataset in folds.
-	"""
-
-	#	################################################################	#
-	#	Verifica dei parametri
-
-	if session_config.kfold.test_folds > len(X_raw):
-		raise ValueError("Il numero di folds non può superare il numero di campioni nel dataset!")
-
-	#	################################################################	#
-	#	CASO SPECIALE: unico fold
-
-	# Nel caso in cui si vuole una singola iterazione, si restituisce l'intero dataset come unico fold. Si effettua comunque la separazione in una porzione temporanea e una porzione dedicata al Test.
-	if session_config.kfold.test_folds == 1:
-
-		if session_config.kfold.test_ratio is None:
-			raise ValueError("La dimensione del test set deve essere specificata quando si utilizza un unico fold.")
-
-		train_indices, test_indices = train_test_split(
-			np.arange(len(X_raw)),
-			test_size=session_config.kfold.test_ratio,
-			stratify=y_encoded,
-			random_state=runtime_config.launch.random_seed
-		)
-
-		return [(train_indices, test_indices)]
-
-	#	################################################################	#
-	#	Suddivisione del dataset in folds.
-
-	skf = StratifiedKFold(
-		n_splits = session_config.kfold.test_folds,
-		shuffle = True,
-		random_state = runtime_config.launch.random_seed
-	)
-
-	return list(skf.split(X_raw, y_encoded))
-
-	# end
-
-def split_train_val(train_indices_temp, y_temp) -> tuple[np.ndarray, np.ndarray]:
-	"""Suddivide il dataset temporaneo per il training in Train e Validation in base ai parametri della sessione corrente.
-
-	Args:
-		train_indices_temp (np.ndarray): Array contenente gli indici di training temporanei.
-		y_temp (np.ndarray): Array contenente le etichette codificate corrispondenti agli indici di training temporanei.
-
-	Returns:
-		tuple: Una tupla contenente gli indici di training e validation suddivisi.
-	"""
-
-	#	################################################################	#
-	#	Suddivisione del dataset in Train e Validation.
-
-	val_fraction_of_temp = session_config.kfold.val_ratio / (session_config.kfold.train_ratio + session_config.kfold.val_ratio)
-	train_indices, val_indices = train_test_split(
-		train_indices_temp,
-		test_size=val_fraction_of_temp,
-		stratify=y_temp,
-		random_state=runtime_config.launch.random_seed
-	)
-
-	train_indices = np.asarray(train_indices, dtype=np.int64)
-	val_indices = np.asarray(val_indices, dtype=np.int64)
-
-	return train_indices, val_indices
-
-#	####################################################################	#
-#	Creazione dei percorsi dei file di output.
-
-def get_fold_directory(output_dir: Path, fold_index: int) -> Path:
-	"""Crea e restituisce il percorso della directory dei risultati per il fold selezionato in modalità di addestramento.
-
-	Args:
-		output_dir (Path): Directory di output principale.
-		fold_index (int): Indice del fold selezionato.
-
-	Returns:
-		Path: Percorso della directory dei risultati per il fold selezionato.
-	"""
-
-	#	################################################################	#
-	#	Verifica dei parametri.
-
-	if not 0 <= fold_index < session_config.kfold.test_folds:
-		raise ValueError(
-			"Indice del fold non valido. \n"
-			f"Atteso: [0, {session_config.kfold.test_folds -1}], "
-			f"Ricevuto: {fold_index}"
-		)
-
-	#	################################################################	#
-	#	Creazione della directory dei risultati per il fold selezionato.
-	#	Vale solo per la modalità di addestramento o se è abilitato il salvataggio dell'output.
-	#	Quando la modalità di valutazione è attiva ma non si vuole salvare l'output, la directory non viene creata.
-
-	fold_results_dir = output_dir / f"fold{fold_index}"
-
-	if runtime_config.launch.exec_mode_train or runtime_config.flags.save_output:
-		fold_results_dir.mkdir(parents=True, exist_ok=False)
-
-	return fold_results_dir
 
 	# end
 
@@ -788,6 +464,7 @@ def init_model(device, dtype, fold_index: int, num_classes: int) -> _BaseModel:
 	#	################################################################	#
 	#	Configurazione del seed per la riproducibilità.
 
+	import os
 	os.environ['PYTHONHASHSEED'] = str(runtime_config.launch.random_seed)
 
 	# Si calcola il seed specifico per il fold corrente.
@@ -1185,7 +862,7 @@ def main(terminal_log: TerminalLog):
 	del execution_config
 
 	print(f"\nDirectory dei risultati per la sessione corrente: {output_dir}")
-	print(f"Percorso del file di configurazione per la sessione corrente: {config_path}")
+	print(f"\nPercorso del file di configurazione per la sessione corrente: {config_path}")
 
 	if runtime_config.flags.save_output:
 		print(f"\nDirectory del report finale della cross-validation: {report_dir}")
@@ -1196,8 +873,16 @@ def main(terminal_log: TerminalLog):
 	#	-----------------------------------------------------------------	#
 	#	Caricamento o generazione (opzionale) del dataset.
 
-	print("\nLoading dataset...")
-	X_raw, y_raw, metadata = load_dataset()
+	X_raw, y_raw, metadata = load_dataset(
+		Path(
+			"Dataset",
+			session_config.dataset.path
+			if not runtime_config.flags.is_flowpic
+			else get_flowpic_dir()
+		),
+		session_config,
+		runtime_config
+	)
 
 	# Verifica della correttezza dei dati caricati.
 	if X_raw is None or y_raw is None:
@@ -1240,7 +925,10 @@ def main(terminal_log: TerminalLog):
 	labels_map_path = output_dir / "labels_map.json"
 
 	reference_labels_path = checkpoint_dir / "labels_map.json" if checkpoint_dir is not None else None
-	y_encoded, labels_map = encode_labels(X_raw, y_raw, labels_map_path, reference_labels_path)
+	y_encoded, labels_map = encode_labels(X_raw, y_raw, reference_labels_path)
+
+	if runtime_config.launch.exec_mode_train or runtime_config.flags.save_output:
+		atomic_dump_json(labels_map_path, labels_map)
 
 	num_classes = check_positive_int(len(labels_map), "num_classes")
 	y_encoded = check_integer_array(y_encoded, num_classes, "y_encoded", allow_duplicates=True)
@@ -1261,10 +949,16 @@ def main(terminal_log: TerminalLog):
 	#	Implementazione della K-fold cross-validation.
 
 	# Riduzione del dataset (opzionale).
-	X_raw, y_encoded, metadata = reduce_dataset(X_raw, y_encoded, metadata)
+	X_raw, y_encoded, metadata = reduce_dataset(
+		X_raw, y_encoded, metadata,
+		session_config, runtime_config
+	)
 
 	# Suddivisione del dataset.
-	folds = split_dataset(X_raw, y_encoded)
+	folds = split_dataset(
+		X_raw, y_encoded,
+		session_config, runtime_config
+	)
 
 	if not folds:
 		raise ValueError(
@@ -1293,17 +987,6 @@ def main(terminal_log: TerminalLog):
 
 	#	-----------------------------------------------------------------	#
 	#	Inizio del training / testing loop per ogni fold del dataset.
-
-	def extract_subset(indices):
-		"""Estrae feature, etichette e metadati per gli indici specificati."""
-
-		return (
-			X_raw[indices],
-			y_encoded[indices],
-			metadata.iloc[indices].copy().reset_index(drop=True)
-		)
-
-		# end extract_subset
 
 	print(f"\n#  {'-'*20}  #")
 
@@ -1339,11 +1022,17 @@ def main(terminal_log: TerminalLog):
 		#	-------------------------------------------------------------	#
 		#	Creazione dei percorsi dei file di output.
 
-		fold_results_dir = get_fold_directory(output_dir, fold_index)
+		fold_results_dir = get_fold_directory(output_dir, fold_index, session_config)
+
+		#	Creazione della directory dei risultati per il fold selezionato.
+		#	Vale solo per la modalità di addestramento o se è abilitato il salvataggio dell'output.
+		#	Quando la modalità di valutazione è attiva ma non si vuole salvare l'output, la directory non viene creata.
+		if runtime_config.launch.exec_mode_train or runtime_config.flags.save_output:
+			fold_results_dir.mkdir(parents=True, exist_ok=False)
+
 		print(f"Directory dei risultati per il fold selezionato: {fold_results_dir}")
 
-		# Gli artefatti del modello sono scritti durante il training
-		# oppure letti dalla sessione sorgente durante la valutazione.
+		# Gli artefatti del modello sono scritti durante il training oppure letti dalla sessione sorgente durante la valutazione.
 		artifact_dir = (
 			fold_results_dir
 			if runtime_config.launch.exec_mode_train
@@ -1366,7 +1055,10 @@ def main(terminal_log: TerminalLog):
 		#	Suddivisione del dataset in Train / Val / Test.
 
 		temp_indices, test_indices = current_fold
-		train_indices, val_indices = split_train_val(temp_indices, y_encoded[temp_indices])
+		train_indices, val_indices = split_train_val(
+			temp_indices, y_encoded[temp_indices],
+			session_config, runtime_config
+		)
 
 		train_indices = check_integer_array(train_indices, y_encoded.size, "train")
 		val_indices = check_integer_array(val_indices, y_encoded.size, "validation")
@@ -1388,9 +1080,9 @@ def main(terminal_log: TerminalLog):
 		fold_training_interrupted = None
 		fold_skip_reason = "no_completed_epoch"
 
-		X_train, y_train, metadata_train = extract_subset(train_indices)
-		X_val, y_val, metadata_val = extract_subset(val_indices)
-		X_test, y_test, metadata_test = extract_subset(test_indices)
+		X_train, y_train, metadata_train = extract_subset(X_raw, y_encoded, metadata, train_indices)
+		X_val, y_val, metadata_val = extract_subset(X_raw, y_encoded, metadata, val_indices)
+		X_test, y_test, metadata_test = extract_subset(X_raw, y_encoded, metadata, test_indices)
 
 		#	-------------------------------------------------------------	#
 		#	Verifica e salvataggio degli indici di split.

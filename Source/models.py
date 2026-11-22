@@ -394,9 +394,22 @@ class _SafeBatchNorm2d(nn.BatchNorm2d):
 
 class _DenseFeatureExtractor(nn.Module):
 
+	def __init__(self, pool_size=None):
+		super().__init__()
+
+		self.pool = (
+			nn.AdaptiveAvgPool2d(pool_size)
+			if pool_size is not None
+			else nn.Identity()
+		)
+
+		# end
+
 	def forward(self, input, lengths=None):
 
-		out = input.flatten(start_dim=1)
+		out = self.pool(input)
+		out = out.flatten(start_dim=1)
+
 		return out
 
 		# end
@@ -958,8 +971,9 @@ class _QuantumModel(_FeatureClassifier):
 		super().__init__(input_height, input_width, input_kind, num_classes, self.encoder_type)
 
 		if self.encoder_type == "dense":
-			self.feature_extractor = _DenseFeatureExtractor()
-			feature_dim = self.input_height * self.input_width
+			pool_size = getattr(self, "flowpic_pool_size", None) if self.input_kind == "flowpic" else None
+			self.feature_extractor = _DenseFeatureExtractor(pool_size=pool_size)
+			feature_dim = pool_size[0] * pool_size[1] if pool_size is not None else self.input_height * self.input_width
 
 		elif self.encoder_type == "cnn":
 			pass
@@ -1015,6 +1029,7 @@ class AngeDenseModel(_QuantumModel):
 	embedding = "angle"
 	encoder_type = "dense"
 	input_activation = AngleActivation
+	flowpic_pool_size = None
 
 	# end class
 
