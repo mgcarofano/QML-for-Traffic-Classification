@@ -92,6 +92,47 @@ def weight_init(m: nn.Module) -> None:
 
 	# end
 
+def migrate_legacy_weights(weights, logit_scale=1.0) -> dict:
+	"""Converte uno `state_dict` legacy nel formato corrente del modello.
+
+	Rinomina le chiavi dei layer provenienti da checkpoint precedenti alla ristrutturazione dell'architettura (`dense1`, `q_layer`, `dense2`) nelle corrispondenti chiavi attuali (`input_adapter`, `processing_block`, `classifier`) e aggiunge il parametro `processing_block.logit_scale` se assente. Se il dizionario non contiene chiavi legacy, lo restituisce invariato.
+
+	Args:
+		weights (dict): Dizionario dei pesi caricato da un checkpoint.
+		logit_scale (float, optional): Valore iniziale da assegnare al layer `processing_block.logit_scale`, se non presente nei pesi legacy. Defaults to 1.0 (preserva il comportamento originale del modello senza riscalamento).
+
+	Returns:
+		dict: Dizionario dei pesi con le chiavi del formato corrente.
+	"""
+
+	# Mapping delle chiavi legacy ai nomi attuali dei layer.
+	_LEGACY_KEY_MAP = {
+		"dense1.weight":    "input_adapter.0.weight",
+		"dense1.bias":      "input_adapter.0.bias",
+		"q_layer.weights":  "processing_block.torch_layer.weights",
+		"dense2.weight":    "classifier.weight",
+		"dense2.bias":      "classifier.bias",
+	}
+
+	# Se non ci sono chiavi legacy, restituisce i pesi nel formato corrente senza modifiche.
+	if not any(k in weights for k in _LEGACY_KEY_MAP):
+		return weights
+
+	# Applica la migrazione delle chiavi legacy a quelle attuali.
+	migrated = {_LEGACY_KEY_MAP.get(k, k): v for k, v in weights.items()}
+
+	# Il vecchio modello non aveva logit_scale.
+	# Utilizzando il valore 1.0 si ripristina il comportamento originale.
+	ref = migrated["classifier.weight"]
+	migrated.setdefault(
+		"processing_block.logit_scale",
+		torch.tensor(float(logit_scale), dtype=ref.dtype, device=ref.device),
+	)
+
+	return migrated
+
+	# end
+
 def check_model_compatibility(model, weights):
 	"""Controlla la compatibilità tra il modello corrente e i pesi caricati da un checkpoint.
 
@@ -222,6 +263,7 @@ class _BaseModel(nn.Module):
 	"""Base PyTorch con validazione dei metadati comuni."""
 
 	is_quantum : bool = False
+	apply_length_mask : bool = True
 	supported_inputs = frozenset({"mirage", "flowpic"})
 	supported_encoders = frozenset({"dense", "cnn", "cnnlstm", "resnet"})
 
@@ -320,7 +362,9 @@ class _BaseModel(nn.Module):
 					f"Trovate lunghezze non valide. Devono essere comprese in [1,{self.input_height}]."
 				)
 
-			x = mask_rows(x.unsqueeze(1), lengths)
+			x = x.unsqueeze(1)
+			if self.apply_length_mask:
+				x = mask_rows(x, lengths)
 
 			# mask = torch.arange(self.input_height, device=x.device)[None, :] < lengths[:, None]
 			# x = x.masked_fill(~mask[:, :, None], 0.0).unsqueeze(1)
@@ -403,12 +447,14 @@ class _DenseFeatureExtractor(nn.Module):
 			else nn.Identity()
 		)
 
+		self.flatten = nn.Flatten()
+
 		# end
 
 	def forward(self, input, lengths=None):
 
 		out = self.pool(input)
-		out = out.flatten(start_dim=1)
+		out = self.flatten(out)
 
 		return out
 

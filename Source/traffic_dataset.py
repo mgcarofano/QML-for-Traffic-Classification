@@ -947,7 +947,7 @@ def load_dataset(
 	if not dataset_path.exists():
 		raise ValueError(
 			"Errore nel caricamento del dataset. \n"
-			f"Il percorso del dataset non esiste."
+			f"Il percorso del dataset non esiste. \n"
 			f"Ricevuto: '{dataset_path}'"
 		)
 

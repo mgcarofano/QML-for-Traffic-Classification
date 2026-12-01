@@ -36,6 +36,7 @@ from Source.cross_validation_report import CrossValidationReport
 from Source.models import _BaseModel
 from Source.models import \
 	weight_init, \
+	migrate_legacy_weights, \
 	check_model_compatibility, \
 	select_model
 from Source.training_functions import \
@@ -642,15 +643,24 @@ def load_source_history(checkpoint_dir, fold_index):
 	required = {
 		"epoch", "time",
 		"train_loss", "train_accuracy",
-		"val_loss", "val_accuracy", "val_macrof1"
+		"val_loss", "val_accuracy"
 	}
 
-	if not required.issubset(history.columns) or history.empty:
-		raise ValueError(f"Storico incompleto o vuoto: {path}")
-	if history["epoch"].duplicated().any() or not np.isfinite(history[list(required)].to_numpy(dtype=float)).all():
-		raise ValueError(f"Storico non valido: {path}")
-	if history["epoch"].tolist() != list(range(1, len(history) + 1)):
-		raise ValueError(f"Epoche non consecutive: {path}")
+	checks_map = {
+		history.empty: "Ricevuto storico vuoto.",
+		history["epoch"].duplicated().any(): "Lo storico contiene epoche duplicate.",
+		history["epoch"].tolist() != list(range(1, len(history) + 1)): "Lo storico contiene epoche non consecutive.",
+		not required.issubset(history.columns): "Ricevuto storico incompleto.",
+		not np.isfinite(history[list(required)].to_numpy(dtype=float)).all(): "Ricevuto storico non valido.",
+		metric == "val_macrof1" and "val_macrof1" not in history.columns: "Lo storico non contiene la metrica 'val_macrof1'."
+	}
+
+	for test, message in checks_map.items():
+		if test:
+			raise ValueError(
+				f"Errore nel caricamento dello storico di addestramento: {path} \n"
+				f"{message}"
+			)
 
 	#	################################################################	#
 	#	Selezione dell'epoca migliore in base alla metrica monitorata.
@@ -907,6 +917,9 @@ def main(terminal_log: TerminalLog):
 			# Si caricano i pesi salvati del modello dalla directory di output specificata.
 			weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
 
+			# Verifica se è necessaria la migrazione dei pesi da un checkpoint legacy e la esegue.
+			weights = migrate_legacy_weights(weights, logit_scale=1.0)
+
 			# Verifica la compatibilità tra il modello corrente e i pesi salvati.
 			check_model_compatibility(model, weights)
 
@@ -1126,7 +1139,12 @@ def main(terminal_log: TerminalLog):
 				if checkpoint_metric == "val_accuracy" \
 				else f"{best_score:.4f}"
 
-			fig, axes = plt.subplots(1, 3, figsize=(18, 5), layout='constrained')
+			# Per motivi di compatibilità con versioni precedenti, controlla se la metrica 'val_macrof1' è presente nello storico.
+			# Se la metrica 'val_macrof1' non è presente, non disegna il terzo grafico.
+			has_macrof1 = "val_macrof1" in train_history_df.columns
+			n_axes = 3 if has_macrof1 else 2
+
+			fig, axes = plt.subplots(1, n_axes, figsize=(n_axes*6, 5), layout='constrained')
 			
 			fig.suptitle(
 				"Metriche di addestramento | "
@@ -1148,11 +1166,12 @@ def main(terminal_log: TerminalLog):
 				best_epoch,
 			)
 
-			draw_train_val_plot(
-				axes[2], "Macro-F1 (%)",
-				None, train_history_df["val_macrof1"].to_list(),
-				best_epoch,
-			)
+			if has_macrof1:
+				draw_train_val_plot(
+					axes[2], "Macro-F1 (%)",
+					None, train_history_df["val_macrof1"].to_list(),
+					best_epoch,
+				)
 
 			plt.savefig(fold_plots_path, bbox_inches='tight')
 			print(f"\nGrafici salvati in {fold_plots_path}")
