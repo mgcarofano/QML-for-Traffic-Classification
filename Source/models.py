@@ -17,7 +17,6 @@
 import torch
 import torch.nn as nn
 import pennylane as qml
-from pathlib import Path
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
@@ -153,7 +152,7 @@ def select_model_legacy(
 	#   Modelli quantistici.
 
 	if model_name == "ampe_fixed_probs":
-		from Source.old_models.quantum_models import AmpeDenseModel as QModel
+		from Source.extra_models.quantum_models import AmpeDenseModel as QModel
 		model = QModel(
 			n_features, n_packets, num_classes,
 			n_layers, n_qubits, n_shots,
@@ -161,7 +160,7 @@ def select_model_legacy(
 		)
 
 	elif model_name == "ange_probs":
-		from Source.old_models.quantum_models import AngeDenseModel as QModel
+		from Source.extra_models.quantum_models import AngeDenseModel as QModel
 		model = QModel(
 			n_features, n_packets, num_classes,
 			n_layers, n_qubits, n_shots,
@@ -172,11 +171,11 @@ def select_model_legacy(
 	#   Modelli classici.
 
 	elif model_name == "traffic":
-		from Source.old_models.classic_models import TrafficCNN as CModel
+		from Source.extra_models.classic_models import TrafficCNN as CModel
 		model = CModel(n_features, n_packets, num_classes)
 
 	elif model_name == "baseline":
-		from Source.old_models.classic_models import CNNLSTMModel as CModel
+		from Source.extra_models.classic_models import CNNLSTMModel as CModel
 		model = CModel(n_features, n_packets, num_classes)
 
 	#   -----------------------------------------------------------------   #
