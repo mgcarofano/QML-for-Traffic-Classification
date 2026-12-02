@@ -366,14 +366,14 @@ class PreprocessingConfig:
 	strategy: str
 	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
 
-	legacy_mode: bool
-	""" Whether to enable legacy mode for backward compatibility. """
+	apply_length_mask: bool
+	""" Whether to apply length mask during preprocessing. """
 
 	@classmethod
 	def from_defaults(cls) -> "PreprocessingConfig":
 		return cls(
 			strategy= "MinMax",
-			legacy_mode= False,
+			apply_length_mask= True,
 		)
 
 		# end
@@ -398,7 +398,7 @@ class PreprocessingConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[PREPROCESSING] Strategy: {self.strategy} | Legacy mode: {self.legacy_mode}"
+		return f"[PREPROCESSING] Strategy: {self.strategy} | Apply length mask? {self.apply_length_mask}"
 
 		# end
 
@@ -970,6 +970,9 @@ class ModelConfig:
 	name: str
 	""" Selected model. Default is 'baseline'. """
 
+	is_legacy: bool
+	""" Whether to enable legacy mode for backward compatibility. """
+
 	quantum: QuantumConfig
 	""" A custom object containing the quantum configuration for the model. Whether the model uses a quantum configuration or not is determined by "is_quantum" property. """
 
@@ -977,6 +980,7 @@ class ModelConfig:
 	def from_defaults(cls) -> "ModelConfig":
 		return cls(
 			name= "baseline",
+			is_legacy= False,
 			quantum= None
 		)
 
@@ -1021,11 +1025,12 @@ class ModelConfig:
 		# end
 
 	def __repr__(self) -> str:
+		legacy_str = "legacy" if self.is_legacy else "current"
 		model_type = "quantum" if self.is_quantum else "classic"
 		model_params = f"\n{self.quantum!r}" if self.is_quantum else ""
 
 		return \
-			f"[MODEL] {self.name} ({model_type})" \
+			f"[MODEL] {self.name} ({model_type}) | Mode: {legacy_str}" \
 			f"{model_params}"
 
 		# end

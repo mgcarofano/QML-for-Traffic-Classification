@@ -752,7 +752,7 @@ def build_scaler(
 			# Controllo già eseguito in configuration.py
 			pass
 
-		if lengths_train is not None and not sc.preprocessing.legacy_mode:
+		if lengths_train is not None and sc.preprocessing.apply_length_mask:
 			valid_train = np.arange(X_train.shape[1])[None, :] < lengths_train[:, None]
 			fit_data = X_train[valid_train]
 		else:
@@ -1280,7 +1280,7 @@ def compute_data_loaders(
 			X_proc = X_proc.reshape(-1, height, width)
 
 			# Applicazione della maschera per azzerare i valori non validi.
-			if not sc.preprocessing.legacy_mode:
+			if sc.preprocessing.apply_length_mask:
 				valid = np.arange(height)[None, :] < lengths[:, None]
 				X_proc[~valid] = 0.0
 

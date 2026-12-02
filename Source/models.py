@@ -26,21 +26,28 @@ if TYPE_CHECKING:
 #	####################################################################	#
 #	Funzioni di compatibilità con checkpoint legacy
 
-def is_legacy_checkpoint(fold_model_path: Path) -> bool:
-	legacy_prefixes = ("dense1.", "q_layer.", "dense2.")
-	weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
+def is_legacy_checkpoint(weights) -> bool:
+	"""Verifica se il checkpoint fornito utilizza layer non compatibili con il formato corrente del modello.
+
+	Args:
+		weights (dict): Dizionario dei pesi caricato da un checkpoint.
+
+	Returns:
+		bool
+	"""
+
+	legacy_prefixes = ("dense1.", "q_layer.", "dense2.", "fc.")
 	return any(k.startswith(legacy_prefixes) for k in weights)
 
 	# end
 
-def migrate_legacy_weights(weights, logit_scale=1.0) -> dict:
+def migrate_legacy_weights(weights) -> dict:
 	"""Converte uno `state_dict` legacy nel formato corrente del modello.
 
 	Rinomina le chiavi dei layer provenienti da checkpoint precedenti alla ristrutturazione dell'architettura (`dense1`, `q_layer`, `dense2`) nelle corrispondenti chiavi attuali (`input_adapter`, `processing_block`, `classifier`) e aggiunge il parametro `processing_block.logit_scale` se assente. Se il dizionario non contiene chiavi legacy, lo restituisce invariato.
 
 	Args:
 		weights (dict): Dizionario dei pesi caricato da un checkpoint.
-		logit_scale (float, optional): Valore iniziale da assegnare al layer `processing_block.logit_scale`, se non presente nei pesi legacy. Defaults to 1.0 (preserva il comportamento originale del modello senza riscalamento).
 
 	Returns:
 		dict: Dizionario dei pesi con le chiavi del formato corrente.
@@ -48,28 +55,73 @@ def migrate_legacy_weights(weights, logit_scale=1.0) -> dict:
 
 	# Mapping delle chiavi legacy ai nomi attuali dei layer.
 	_LEGACY_KEY_MAP = {
-		"dense1.weight":    "input_adapter.0.weight",
-		"dense1.bias":      "input_adapter.0.bias",
-		"q_layer.weights":  "processing_block.torch_layer.weights",
-		"dense2.weight":    "classifier.weight",
-		"dense2.bias":      "classifier.bias",
+		"dense1.weight":	"input_adapter.0.weight",
+		"dense1.bias":		"input_adapter.0.bias",
+		"q_layer.weights":	"processing_block.torch_layer.weights",
+		"dense2.weight":	"classifier.weight",
+		"dense2.bias":		"classifier.bias",
+		"fc.weight":		"classifier.weight",
+		"fc.bias":			"classifier.bias",
 	}
 
 	# Rinomina le chiavi solo se presenti (le altre restano invariate).
 	migrated = {_LEGACY_KEY_MAP.get(k, k): v for k, v in weights.items()}
 
-	# Il parametro logit_scale esiste solo nei modelli quantistici (QuantumBlock).
-	is_quantum = any(k.startswith("processing_block.") for k in migrated)
-
-	if is_quantum and "processing_block.logit_scale" not in migrated:
-		ref = migrated["classifier.weight"]
-		migrated["processing_block.logit_scale"] = torch.tensor(
-			float(logit_scale), dtype=ref.dtype, device=ref.device
-		)
-
 	return migrated
 
 	# end
+
+def add_missing_logit_scale(model, weights: dict, value: float = 1.0) -> dict:
+	"""Aggiunge il layer 'logit_scale' se il modello lo prevede ma il checkpoint non lo contiene.
+
+	Args:
+		model: Il modello corrente.
+		weights (dict): Dizionario dei pesi caricato da un checkpoint.
+		value (float, optional): Valore da assegnare al layer 'logit_scale' se mancante. Default è 1.0.
+
+	Returns:
+		dict: Dizionario dei pesi aggiornato con il layer 'logit_scale' se necessario.
+	"""
+
+	key = "processing_block.logit_scale"
+	state = model.state_dict()
+
+	if key in state and key not in weights:
+		weights = dict(weights)
+		weights[key] = torch.tensor(float(value), dtype=state[key].dtype)
+
+	return weights
+
+	# end
+
+def swap_groupnorm_to_batchnorm(model: nn.Module, weights: dict) -> list[str]:
+	"""Ripristina BatchNorm2d per checkpoint legacy.
+
+	Args:
+		model (nn.Module): Il modello corrente.
+		weights (dict): Dizionario dei pesi caricato da un checkpoint.
+
+	Returns:
+		list[str]: Nomi dei moduli sostituiti.
+	"""
+
+	replaced = []
+	reference = next(model.parameters())
+
+	for name, module in list(model.named_modules()):
+		if isinstance(module, nn.GroupNorm) and f"{name}.running_mean" in weights:
+			parent_name, _, child_name = name.rpartition(".")
+			parent = model.get_submodule(parent_name) if parent_name else model
+
+			batch_norm = nn.BatchNorm2d(module.num_channels).to(
+				device=reference.device, dtype=reference.dtype
+			)
+			setattr(parent, child_name, batch_norm)
+			replaced.append(name)
+
+	return replaced
+
+	# end
 
 def select_model_legacy(
 		model_name: str,
@@ -123,7 +175,7 @@ def select_model_legacy(
 		from Source.old_models.classic_models import TrafficCNN as CModel
 		model = CModel(n_features, n_packets, num_classes)
 
-	elif model_name == "hybrid":
+	elif model_name == "baseline":
 		from Source.old_models.classic_models import CNNLSTMModel as CModel
 		model = CModel(n_features, n_packets, num_classes)
 

@@ -37,6 +37,8 @@ from Source.models import _BaseModel
 from Source.models import \
 	is_legacy_checkpoint, \
 	migrate_legacy_weights, \
+	add_missing_logit_scale, \
+	swap_groupnorm_to_batchnorm, \
 	select_model_legacy
 from Source.models import \
 	weight_init, \
@@ -318,7 +320,7 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 #	####################################################################	#
 #	Configurazione dei componenti di addestramento.
 
-def init_model(device, dtype, fold_index: int, num_classes: int, legacy_class: bool):
+def init_model(device, dtype, fold_index: int, num_classes: int):
 	"""Inizializza e restituisce il modello selezionato. Il blocco classico utilizza il dispositivo e la precisione specificati, mentre il blocco quantum utilizza CPU/float64.
 
 	Args:
@@ -326,7 +328,6 @@ def init_model(device, dtype, fold_index: int, num_classes: int, legacy_class: b
 		dtype: Precisione numerica per la parte classica.
 		fold_index (int): Indice del fold corrente per la cross-validation.
 		num_classes (int): Numero di classi per la classificazione.
-		legacy_class (bool): Indica se utilizzare la modalità legacy per il modello.
 
 	Returns:
 		Il modello inizializzato.
@@ -354,13 +355,13 @@ def init_model(device, dtype, fold_index: int, num_classes: int, legacy_class: b
 	#	################################################################	#
 	#	Scelta e istanziazione del modello.
 
-	if not legacy_class:
+	if not session_config.model.is_legacy:
 		model : _BaseModel = select_model(
 			num_classes, fold_seed,
 			session_config, runtime_config
 		)
 
-	elif legacy_class:
+	elif session_config.model.is_legacy:
 		model = select_model_legacy(
 			model_name=session_config.model.name,
 			n_features=session_config.dataset.n_features,
@@ -379,9 +380,9 @@ def init_model(device, dtype, fold_index: int, num_classes: int, legacy_class: b
 	# Inizializzazione dei pesi del modello.
 	model.apply(weight_init)
 
-	# Il modello legacy non maschera il padding.
-	if session_config.preprocessing.legacy_mode:
-		model.apply_length_mask = False
+	# Applica il mascheramento del padding, se richiesto e se supportato dal modello.
+	if hasattr(model, "apply_length_mask"):
+		model.apply_length_mask = session_config.preprocessing.apply_length_mask
 
 	# Trasferimento dei blocchi del modello sul dispositivo selezionato.
 	for name, block in model.named_children():
@@ -897,12 +898,7 @@ def main(terminal_log: TerminalLog):
 		#	------------------------------------------------------------	#
 		#	Inizializzazione del modello.
 
-		if not runtime_config.launch.exec_mode_train:
-			legacy_class = is_legacy_checkpoint(fold_model_path)
-		else:
-			legacy_class = False
-
-		model = init_model(device, dtype, fold_index, num_classes, legacy_class)
+		model = init_model(device, dtype, fold_index, num_classes)
 
 		# Stampa e salvataggio delle informazioni sul modello.
 		if fold_index == 0:
@@ -956,9 +952,44 @@ def main(terminal_log: TerminalLog):
 			# Si caricano i pesi salvati del modello dalla directory di output specificata.
 			weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
 
-			# La migrazione dei pesi è necessaria solo se il checkpoint utilizza il formato legacy.
-			if not legacy_class:
-				weights = migrate_legacy_weights(weights, logit_scale=1.0)
+			legacy_class = is_legacy_checkpoint(weights)
+			# print(f"Legacy configuration: {legacy_class}, {session_config.model.is_legacy}")
+
+			# Possibili combinazioni:
+			# FALSE, FALSE -> FALSE
+			# I pesi caricati non contengono layer legacy e il modello corrente non è in modalità legacy.
+			# FALSE, TRUE -> ERRORE
+			# I pesi caricati non contengono layer legacy e il modello corrente è in modalità legacy.
+			# TRUE, FALSE -> TRUE
+			# I pesi caricati contengono layer legacy e il modello corrente non è in modalità legacy.
+			# TRUE, TRUE -> FALSE
+			# I pesi caricati contengono layer legacy e il modello corrente è in modalità legacy.
+
+			if not legacy_class and session_config.model.is_legacy:
+				raise ValueError(
+					"Errore nel caricamento dei pesi: \n"
+					"I pesi non contengono layer legacy ma è stato selezionato un modello legacy. \n"
+					"Riprova con --no-model.is_legacy."
+				)
+
+			# La migrazione dei pesi è necessaria solo se nel checkpoint ci sono layer non compatibili con il formato corrente.
+			# La verifica viene eseguita direttamente all'interno di questa funzione.
+			if legacy_class and not session_config.model.is_legacy:
+				weights = migrate_legacy_weights(weights)
+
+			# Nei checkpoint più recenti, il layer 'logit_scale' potrebbe essere mancante.
+			# Si utilizza il valore 1.0 per preservare il comportamento originale del modello senza riscalamento.
+			if not session_config.model.is_legacy:
+				runtime_config.debug_print("Aggiunta del layer 'logit_scale' con valore 1.0.")
+				weights = add_missing_logit_scale(model, weights, value=1.0)
+
+			# Per checkpoint addestrati con BatchNorm2d al posto di GroupNorm.
+			replaced = swap_groupnorm_to_batchnorm(model, weights)
+			if replaced:
+				runtime_config.debug_print(
+					"Normalizzazione ripristinata a BatchNorm2d. \n"
+					f"Layer sostituiti: {replaced}"
+				)
 
 			# Verifica la compatibilità tra il modello corrente e i pesi salvati.
 			check_model_compatibility(model, weights)
