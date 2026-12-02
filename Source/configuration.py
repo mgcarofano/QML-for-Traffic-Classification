@@ -366,10 +366,14 @@ class PreprocessingConfig:
 	strategy: str
 	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
 
+	legacy_mode: bool
+	""" Whether to enable legacy mode for backward compatibility. """
+
 	@classmethod
 	def from_defaults(cls) -> "PreprocessingConfig":
 		return cls(
 			strategy= "MinMax",
+			legacy_mode= False,
 		)
 
 		# end
@@ -394,7 +398,7 @@ class PreprocessingConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[PREPROCESSING] Strategy: {self.strategy}"
+		return f"[PREPROCESSING] Strategy: {self.strategy} | Legacy mode: {self.legacy_mode}"
 
 		# end
 
@@ -1066,7 +1070,7 @@ class FlagsConfig:
 	def __repr__(self) -> str:
 		return \
 			f"[FLAGS] " \
-			f"Print debug? {self.debug} | Print debug in traffic converter? {self.debug_cycle}\n" \
+			f"Print debug? {self.debug} | Print debug in traffic converter? {self.debug_cycle} \n" \
 			f"        Is FlowPic? {self.is_flowpic} | Save output? {self.save_output}"
 	
 		# end

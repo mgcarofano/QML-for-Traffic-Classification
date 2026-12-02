@@ -17,10 +17,128 @@
 import torch
 import torch.nn as nn
 import pennylane as qml
+from pathlib import Path
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
 	from Source.configuration import SessionConfig, RuntimeConfig
+
+#	####################################################################	#
+#	Funzioni di compatibilità con checkpoint legacy
+
+def is_legacy_checkpoint(fold_model_path: Path) -> bool:
+	legacy_prefixes = ("dense1.", "q_layer.", "dense2.")
+	weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
+	return any(k.startswith(legacy_prefixes) for k in weights)
+
+	# end
+
+def migrate_legacy_weights(weights, logit_scale=1.0) -> dict:
+	"""Converte uno `state_dict` legacy nel formato corrente del modello.
+
+	Rinomina le chiavi dei layer provenienti da checkpoint precedenti alla ristrutturazione dell'architettura (`dense1`, `q_layer`, `dense2`) nelle corrispondenti chiavi attuali (`input_adapter`, `processing_block`, `classifier`) e aggiunge il parametro `processing_block.logit_scale` se assente. Se il dizionario non contiene chiavi legacy, lo restituisce invariato.
+
+	Args:
+		weights (dict): Dizionario dei pesi caricato da un checkpoint.
+		logit_scale (float, optional): Valore iniziale da assegnare al layer `processing_block.logit_scale`, se non presente nei pesi legacy. Defaults to 1.0 (preserva il comportamento originale del modello senza riscalamento).
+
+	Returns:
+		dict: Dizionario dei pesi con le chiavi del formato corrente.
+	"""
+
+	# Mapping delle chiavi legacy ai nomi attuali dei layer.
+	_LEGACY_KEY_MAP = {
+		"dense1.weight":    "input_adapter.0.weight",
+		"dense1.bias":      "input_adapter.0.bias",
+		"q_layer.weights":  "processing_block.torch_layer.weights",
+		"dense2.weight":    "classifier.weight",
+		"dense2.bias":      "classifier.bias",
+	}
+
+	# Rinomina le chiavi solo se presenti (le altre restano invariate).
+	migrated = {_LEGACY_KEY_MAP.get(k, k): v for k, v in weights.items()}
+
+	# Il parametro logit_scale esiste solo nei modelli quantistici (QuantumBlock).
+	is_quantum = any(k.startswith("processing_block.") for k in migrated)
+
+	if is_quantum and "processing_block.logit_scale" not in migrated:
+		ref = migrated["classifier.weight"]
+		migrated["processing_block.logit_scale"] = torch.tensor(
+			float(logit_scale), dtype=ref.dtype, device=ref.device
+		)
+
+	return migrated
+
+	# end
+
+def select_model_legacy(
+		model_name: str,
+		n_features: int, n_packets: int, num_classes: int,
+		n_layers: int, n_qubits: int, n_shots: int, dev_name: str,
+		random_seed: int
+	):
+	"""Seleziona e restituisce il modello specificato.
+
+	Args:
+		model_name (str): Nome del modello da selezionare.
+		n_features (int): Numero di feature per pacchetto.
+		n_packets (int): Numero di pacchetti nell'input.
+		num_classes (int): Numero di classi per la classificazione.
+		n_layers (int): Numero di layer nel circuito quantistico (se applicabile).
+		n_qubits (int): Numero di qubit nel circuito quantistico (se applicabile).
+		n_shots (int): Numero di ripetizioni per il circuito quantistico (se applicabile).
+		dev_name (str): Nome del dispositivo quantistico (se applicabile).
+		random_seed (int): Seed per la generazione casuale (se applicabile).
+
+	Raises:
+		NotImplementedError: Se il modello specificato non è implementato.
+
+	Returns:
+		tuple: il modello selezionato.
+	"""
+
+	#   -----------------------------------------------------------------   #
+	#   Modelli quantistici.
+
+	if model_name == "ampe_fixed_probs":
+		from Source.old_models.quantum_models import AmpeDenseModel as QModel
+		model = QModel(
+			n_features, n_packets, num_classes,
+			n_layers, n_qubits, n_shots,
+			random_seed, dev_name,
+		)
+
+	elif model_name == "ange_probs":
+		from Source.old_models.quantum_models import AngeDenseModel as QModel
+		model = QModel(
+			n_features, n_packets, num_classes,
+			n_layers, n_qubits, n_shots,
+			random_seed, dev_name,
+		)
+
+	#   -----------------------------------------------------------------   #
+	#   Modelli classici.
+
+	elif model_name == "traffic":
+		from Source.old_models.classic_models import TrafficCNN as CModel
+		model = CModel(n_features, n_packets, num_classes)
+
+	elif model_name == "hybrid":
+		from Source.old_models.classic_models import CNNLSTMModel as CModel
+		model = CModel(n_features, n_packets, num_classes)
+
+	#   -----------------------------------------------------------------   #
+	#   Modello non riconosciuto.
+
+	else:
+		raise NotImplementedError(f"Modello non riconosciuto: {model_name}")
+
+	#   -----------------------------------------------------------------   #
+	#   Ritorno del modello selezionato.
+
+	return model
+
+	# end
 
 #	####################################################################	#
 #	Funzioni di utilità
@@ -92,47 +210,6 @@ def weight_init(m: nn.Module) -> None:
 
 	# end
 
-def migrate_legacy_weights(weights, logit_scale=1.0) -> dict:
-	"""Converte uno `state_dict` legacy nel formato corrente del modello.
-
-	Rinomina le chiavi dei layer provenienti da checkpoint precedenti alla ristrutturazione dell'architettura (`dense1`, `q_layer`, `dense2`) nelle corrispondenti chiavi attuali (`input_adapter`, `processing_block`, `classifier`) e aggiunge il parametro `processing_block.logit_scale` se assente. Se il dizionario non contiene chiavi legacy, lo restituisce invariato.
-
-	Args:
-		weights (dict): Dizionario dei pesi caricato da un checkpoint.
-		logit_scale (float, optional): Valore iniziale da assegnare al layer `processing_block.logit_scale`, se non presente nei pesi legacy. Defaults to 1.0 (preserva il comportamento originale del modello senza riscalamento).
-
-	Returns:
-		dict: Dizionario dei pesi con le chiavi del formato corrente.
-	"""
-
-	# Mapping delle chiavi legacy ai nomi attuali dei layer.
-	_LEGACY_KEY_MAP = {
-		"dense1.weight":    "input_adapter.0.weight",
-		"dense1.bias":      "input_adapter.0.bias",
-		"q_layer.weights":  "processing_block.torch_layer.weights",
-		"dense2.weight":    "classifier.weight",
-		"dense2.bias":      "classifier.bias",
-	}
-
-	# Se non ci sono chiavi legacy, restituisce i pesi nel formato corrente senza modifiche.
-	if not any(k in weights for k in _LEGACY_KEY_MAP):
-		return weights
-
-	# Applica la migrazione delle chiavi legacy a quelle attuali.
-	migrated = {_LEGACY_KEY_MAP.get(k, k): v for k, v in weights.items()}
-
-	# Il vecchio modello non aveva logit_scale.
-	# Utilizzando il valore 1.0 si ripristina il comportamento originale.
-	ref = migrated["classifier.weight"]
-	migrated.setdefault(
-		"processing_block.logit_scale",
-		torch.tensor(float(logit_scale), dtype=ref.dtype, device=ref.device),
-	)
-
-	return migrated
-
-	# end
-
 def check_model_compatibility(model, weights):
 	"""Controlla la compatibilità tra il modello corrente e i pesi caricati da un checkpoint.
 
@@ -176,8 +253,9 @@ def check_model_compatibility(model, weights):
 			problems.append(f'{label}:\n  ' + '\n  '.join(values))
 
 	if problems:
+		legacy_mode_str = "legacy" if getattr(model, "is_legacy", False) else "current"
 		raise RuntimeError(
-			f"Errore durante il caricamento del modello: {type(model).__name__}\n"
+			f"Errore durante il caricamento del modello: {type(model).__name__} ({legacy_mode_str}) \n"
 			+ '\n'.join(problems)
 		)
 
@@ -262,6 +340,7 @@ def mask_rows(x, lengths):
 class _BaseModel(nn.Module):
 	"""Base PyTorch con validazione dei metadati comuni."""
 
+	is_legacy : bool = False
 	is_quantum : bool = False
 	apply_length_mask : bool = True
 	supported_inputs = frozenset({"mirage", "flowpic"})
@@ -780,15 +859,18 @@ class QuantumBlock(nn.Module):
 		#	############################################################	#
 		#	Definizione del circuito quantistico.
 
-		qnode = qml.set_shots(qnode, shots=self.n_shots)
-		if self.diff_method == 'parameter-shift':
-			qnode = qml.transforms.broadcast_expand(qnode)
+		self.qnode = qnode
+
+		if dev_name.startswith("fake"):
+			self.qnode = qml.set_shots(self.qnode, shots=self.n_shots)
+		if diff_method == 'parameter-shift':
+			self.qnode = qml.transforms.broadcast_expand(self.qnode)
 
 		weight_shapes = {'weights': qml.StronglyEntanglingLayers.shape(
 			n_layers=self.q_layers, n_wires=self.n_qubits
 		)}
 
-		self.torch_layer = qml.qnn.TorchLayer(qnode, weight_shapes)
+		self.torch_layer = qml.qnn.TorchLayer(self.qnode, weight_shapes)
 
 		# end
 
@@ -822,8 +904,7 @@ class QuantumBlock(nn.Module):
 		shapes = {name: tuple(p.shape) for name, p in self.torch_layer.named_parameters()}
 
 		# 2. Ispezione dinamica del QNode tramite QuantumTape
-		qnode = self.torch_layer.qnode
-		dev = qnode.device
+		dev = self.qnode.device
 
 		# Costruisce il tape usando dummy tensor per ispezionare il circuito reale
 		dummy_inputs = torch.full(
@@ -838,7 +919,7 @@ class QuantumBlock(nn.Module):
 		}
 
 		try:
-			tape = qnode.construct((dummy_inputs,), dummy_weights)
+			tape = self.qnode.construct((dummy_inputs,), dummy_weights)
 		except Exception as e:
 			return f"<repr non disponibile: {e}>"
 
@@ -853,7 +934,7 @@ class QuantumBlock(nn.Module):
 
 		dev_name = dev.short_name if hasattr(dev, "short_name") else getattr(dev, "name", str(dev))
 		shots = tape.shots
-		diff_method = getattr(qnode, "diff_method", self.diff_method)
+		diff_method = getattr(self.qnode, "diff_method", self.diff_method)
 
 		return (
 			f"device='{dev_name}', "
@@ -864,12 +945,6 @@ class QuantumBlock(nn.Module):
 			f"  measurement={meas_str}, \n"
 			f"  weight_shapes={shapes}"
 		)
-
-		# end
-
-	@property
-	def qnode(self):
-		return self.torch_layer.qnode
 
 		# end
 
@@ -1019,7 +1094,11 @@ class _QuantumModel(_FeatureClassifier):
 		if self.encoder_type == "dense":
 			pool_size = getattr(self, "flowpic_pool_size", None) if self.input_kind == "flowpic" else None
 			self.feature_extractor = _DenseFeatureExtractor(pool_size=pool_size)
-			feature_dim = pool_size[0] * pool_size[1] if pool_size is not None else self.input_height * self.input_width
+
+			feature_dim = \
+				pool_size[0] * pool_size[1] \
+				if pool_size is not None \
+				else self.input_height * self.input_width
 
 		elif self.encoder_type == "cnn":
 			pass
@@ -1046,6 +1125,18 @@ class _QuantumModel(_FeatureClassifier):
 		self.processing_block = block
 
 		self.classifier = nn.Linear(block.output_dim, self.num_classes)
+
+		# end
+	
+	@property
+	def qnode(self):
+		return self.processing_block.qnode
+
+		# end
+	
+	@property
+	def torch_layer(self):
+		return self.processing_block.torch_layer
 
 		# end
 

@@ -364,7 +364,7 @@ class CrossValidationReport:
         # Prepara le predizioni del test con le informazioni aggiuntive: Fold, SampleIndex.
         pooled = test_predictions.reset_index(drop=True).copy()
         pooled.insert(0, "Fold", int(fold_index))
-        pooled.insert(0, "SampleIndex", test_indices)
+        # pooled.insert(0, "SampleIndex", test_indices)
         self.predictions.append(pooled)
         self.test_counts[test_indices] += 1
 
@@ -429,15 +429,13 @@ class CrossValidationReport:
         #   Preparazione dei percorsi per i file di report.
 
         report_dir = Path(report_dir)
-        suffix = "holdout" if self.protocol == "holdout" else "oof"
-        plot_prefix = 'Holdout' if suffix == 'holdout' else 'Out-of-fold'
 
         cv_report_path = report_dir / "cv_report.json"
         fold_metrics_path = report_dir / "fold_metrics.csv"
 
-        pooled_predictions_path = report_dir / f"predictions_{suffix}.csv"
-        pooled_classification_path = report_dir / f"classification_report_{suffix}.txt"
-        pooled_confusion_matrix_path = report_dir / f"confusion_matrix_{suffix}.png"
+        pooled_predictions_path = report_dir / f"predictions_oof.csv"
+        pooled_classification_path = report_dir / f"classification_report_oof.txt"
+        pooled_confusion_matrix_path = report_dir / f"confusion_matrix_oof.png"
 
         #   ############################################################    #
         #   Seleziona i fold completati.
@@ -454,10 +452,11 @@ class CrossValidationReport:
 
         pooled = (
             pd.concat(self.predictions, ignore_index=True)
-            .sort_values("SampleIndex")
+            # .sort_values("SampleIndex")
             .reset_index(drop=True)
             if self.predictions
-            else pd.DataFrame(columns=["SampleIndex", "Fold", "FlowID", "Actual", "Predicted"])
+            # else pd.DataFrame(columns=["SampleIndex", "Fold", "FlowID", "Actual", "Predicted"])
+            else pd.DataFrame(columns=["Fold", "FlowID", "Actual", "Predicted"])
         )
 
         covered = int(np.count_nonzero(self.test_counts))
@@ -563,7 +562,7 @@ class CrossValidationReport:
         #   ############################################################    #
         #   Generazione degli artefatti aggregati (predizioni, report e matrici).
 
-        if not pooled.empty:
+        if not self.protocol == "holdout" and not pooled.empty:
 
             labels = np.arange(self.num_classes)
 
@@ -597,9 +596,7 @@ class CrossValidationReport:
             figure = plt.figure(figsize=(10, 8))
             try:
                 plt.tight_layout()
-                plt.title(f"{plot_prefix} — {summary['status']}")
-                plt.ylabel("True Label")
-                plt.xlabel("Predicted Label")
+                plt.title(f"Matrice di confusione normalizzata su predizioni aggregate")
 
                 draw_confusion_matrix(norm_cm, self.class_names)
                 atomic_write(

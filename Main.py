@@ -35,8 +35,11 @@ import torch.nn as nn
 from Source.cross_validation_report import CrossValidationReport
 from Source.models import _BaseModel
 from Source.models import \
-	weight_init, \
+	is_legacy_checkpoint, \
 	migrate_legacy_weights, \
+	select_model_legacy
+from Source.models import \
+	weight_init, \
 	check_model_compatibility, \
 	select_model
 from Source.training_functions import \
@@ -315,7 +318,7 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 #	####################################################################	#
 #	Configurazione dei componenti di addestramento.
 
-def init_model(device, dtype, fold_index: int, num_classes: int) -> _BaseModel:
+def init_model(device, dtype, fold_index: int, num_classes: int, legacy_class: bool):
 	"""Inizializza e restituisce il modello selezionato. Il blocco classico utilizza il dispositivo e la precisione specificati, mentre il blocco quantum utilizza CPU/float64.
 
 	Args:
@@ -323,9 +326,10 @@ def init_model(device, dtype, fold_index: int, num_classes: int) -> _BaseModel:
 		dtype: Precisione numerica per la parte classica.
 		fold_index (int): Indice del fold corrente per la cross-validation.
 		num_classes (int): Numero di classi per la classificazione.
+		legacy_class (bool): Indica se utilizzare la modalità legacy per il modello.
 
 	Returns:
-		_BaseModel: Il modello inizializzato.
+		Il modello inizializzato.
 	"""
 
 	#	################################################################	#
@@ -350,16 +354,34 @@ def init_model(device, dtype, fold_index: int, num_classes: int) -> _BaseModel:
 	#	################################################################	#
 	#	Scelta e istanziazione del modello.
 
-	model : _BaseModel = select_model(
-		num_classes, fold_seed,
-		session_config, runtime_config
-	)
+	if not legacy_class:
+		model : _BaseModel = select_model(
+			num_classes, fold_seed,
+			session_config, runtime_config
+		)
+
+	elif legacy_class:
+		model = select_model_legacy(
+			model_name=session_config.model.name,
+			n_features=session_config.dataset.n_features,
+			n_packets=session_config.dataset.n_packets,
+			num_classes=num_classes,
+			n_layers=session_config.model.quantum.q_layers,
+			n_qubits=session_config.model.quantum.n_qubits,
+			n_shots=session_config.model.quantum.n_shots,
+			dev_name=session_config.model.quantum.simulator,
+			random_seed=runtime_config.launch.random_seed
+		)
 
 	# Inizializzazione classica su CPU nella precisione richiesta.
 	model = model.to(device="cpu", dtype=dtype)
 
 	# Inizializzazione dei pesi del modello.
 	model.apply(weight_init)
+
+	# Il modello legacy non maschera il padding.
+	if session_config.preprocessing.legacy_mode:
+		model.apply_length_mask = False
 
 	# Trasferimento dei blocchi del modello sul dispositivo selezionato.
 	for name, block in model.named_children():
@@ -579,13 +601,18 @@ def get_model_info(model) -> str:
 		for name, p in model.named_parameters()
 	], columns=["Name", "Shape", "Params"])
 
+	input_str = \
+		f"{model.input_kind}, {model.input_height}x{model.input_width}" \
+		if not model.is_legacy \
+		else f"{'flowpic' if runtime_config.flags.is_flowpic else 'mirage'}, {model.n_packets}x{model.n_features}"
+
 	return (
 		"Informazioni sul dataset: \n"
 		f"{session_config.dataset!r} | Classes: {model.num_classes} \n\n"
 
 		"Modello selezionato: \n"
-		f"{session_config.model!r}"
-		f"[INPUT] {model.input_kind}, {model.input_height}x{model.input_width} \n\n"
+		f"{session_config.model!r} \n"
+		f"[INPUT] {input_str} \n\n"
 
 		"Struttura interna: \n"
 		f"{str(model)} \n\n"
@@ -849,7 +876,14 @@ def main(terminal_log: TerminalLog):
 		#	Costruzione dei DataLoader per PyTorch.
 		#	Verifica della lunghezza dei Loader.
 		
-		indices, loaders = prepare_fold(fold_index, artifact_dir)
+		indices, loaders = prepare_fold(
+			fold_index, artifact_dir,
+
+			# Salva su disco gli artefatti del fold corrente solo se la cartella del fold esiste, cioè in training o con save_output=True.
+			fold_results_dir \
+			if not runtime_config.launch.exec_mode_train and runtime_config.flags.save_output
+			else None
+		)
 
 		train_indices, val_indices, test_indices = indices
 		train_loader, val_loader, test_loader = loaders
@@ -863,7 +897,12 @@ def main(terminal_log: TerminalLog):
 		#	------------------------------------------------------------	#
 		#	Inizializzazione del modello.
 
-		model = init_model(device, dtype, fold_index, num_classes)
+		if not runtime_config.launch.exec_mode_train:
+			legacy_class = is_legacy_checkpoint(fold_model_path)
+		else:
+			legacy_class = False
+
+		model = init_model(device, dtype, fold_index, num_classes, legacy_class)
 
 		# Stampa e salvataggio delle informazioni sul modello.
 		if fold_index == 0:
@@ -878,7 +917,7 @@ def main(terminal_log: TerminalLog):
 
 		# Visualizzazione e salvataggio del circuito quantistico.
 		if model.is_quantum and runtime_config.flags.save_output:
-			q_plot = draw_quantum_circuit(model, session_config)
+			q_plot = draw_quantum_circuit(model)
 			
 			q_plot.set_size_inches(6, 7.5)
 			q_plot.suptitle("Quantum Circuit")
@@ -911,14 +950,15 @@ def main(terminal_log: TerminalLog):
 		#	Valutazione del modello.
 
 		if not runtime_config.launch.exec_mode_train:
-			print(f"Caricamento pesi per il modello per la valutazione da: {fold_model_path}")
+			print(f"\nCaricamento pesi per il modello per la valutazione da: {fold_model_path}")
 			print("Il modello non verrà addestrato, ma solo valutato sul test set.")
 
 			# Si caricano i pesi salvati del modello dalla directory di output specificata.
 			weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
 
-			# Verifica se è necessaria la migrazione dei pesi da un checkpoint legacy e la esegue.
-			weights = migrate_legacy_weights(weights, logit_scale=1.0)
+			# La migrazione dei pesi è necessaria solo se il checkpoint utilizza il formato legacy.
+			if not legacy_class:
+				weights = migrate_legacy_weights(weights, logit_scale=1.0)
 
 			# Verifica la compatibilità tra il modello corrente e i pesi salvati.
 			check_model_compatibility(model, weights)
@@ -1195,9 +1235,7 @@ def main(terminal_log: TerminalLog):
 
 			plt.figure(figsize=(10, 8))
 			plt.tight_layout()
-			plt.title("Confusion Matrix")
-			plt.ylabel('True Label')
-			plt.xlabel('Predicted Label')
+			plt.title(f"Matrice di confusione per fold{fold_index}")
 
 			draw_confusion_matrix(cm, class_names)
 			plt.savefig(fold_confusion_matrix_path, bbox_inches='tight')

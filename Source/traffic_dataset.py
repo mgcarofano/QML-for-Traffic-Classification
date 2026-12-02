@@ -670,7 +670,9 @@ def extract_subset(X_raw, y_encoded, metadata, indices):
 	# end
 
 def build_scaler(
-		X_train: np.ndarray, lengths_train: np.ndarray, fold_scaler_path: Path,
+		X_train: np.ndarray, lengths_train: np.ndarray,
+		fold_scaler_path: Path,
+		save_path: Path,
 		sc: SessionConfig,
 		rc: RuntimeConfig
 	):
@@ -680,6 +682,7 @@ def build_scaler(
 		X_train (np.ndarray): Array contenente i dati del training set.
 		lengths_train (np.ndarray): Array contenente le lunghezze valide per ciascun campione del training set.
 		fold_scaler_path (Path): Percorso del file in cui salvare o caricare lo scaler.
+		save_path (Path): Percorso del file in cui salvare lo scaler.
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
@@ -703,38 +706,41 @@ def build_scaler(
 		not isinstance(scaler, FunctionTransformer) and \
 		scaler.func is not np.log1p
 
+	scaler = None
+
 	#	################################################################	#
-	#	Per la modalità di valutazione:
-	#	Recupera lo scaler dal checkpoint.
+	#	Per la modalità di valutazione (con scaler disponibile):
+	#	Prova a recuperare lo scaler dal checkpoint.
 
-	if not rc.launch.exec_mode_train and not fold_scaler_path.is_file():
-		print(
-			"\nErrore nel caricamento dello scaler: \n"
-			f"Scaler del checkpoint non disponibile: '{fold_scaler_path}' \n"
-			"Non è possibile garantire il preprocessing originale."
-		)
+	if not rc.launch.exec_mode_train:
+		if fold_scaler_path.is_file():
 
-	if not rc.launch.exec_mode_train and fold_scaler_path.is_file():
+			with fold_scaler_path.open("rb") as stream:
+				scaler = pickle.load(stream)
 
-		with fold_scaler_path.open("rb") as stream:
-			scaler = pickle.load(stream)
+			if check_minmax(scaler):
+				raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax.")
+			if check_log1p(scaler):
+				raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p.")
 
-		if check_minmax(scaler):
-			raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax.")
-		if check_log1p(scaler):
-			raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p.")
+			if getattr(scaler, "n_features_in_", None) != n_features:
+				raise ValueError(
+					"Errore nel caricamento dello scaler: \n"
+					"Lo scaler caricato non è compatibile con il numero di feature del training set."
+				)
 
-		if getattr(scaler, "n_features_in_", None) != n_features:
-			raise ValueError(
-				"Errore nel caricamento dello scaler: \n"
-				"Lo scaler caricato non è compatibile con il numero di feature del training set."
+		else:
+			print(
+				"\nErrore nel caricamento dello scaler: \n"
+				f"Scaler del checkpoint non disponibile: '{fold_scaler_path}' \n"
+				"Non è possibile garantire il preprocessing originale."
 			)
 
 	#	################################################################	#
-	#	Per la modalità di addestramento:
+	#	Per la modalità di addestramento (o valutazione senza scaler disponibile):
 	#	Crea e adatta lo scaler sui dati del training set corrente.
 
-	else:
+	if scaler is None:
 		if sc.preprocessing.strategy == "MinMax":
 			scaler = MinMaxScaler(feature_range=(0, 1))
 
@@ -746,7 +752,7 @@ def build_scaler(
 			# Controllo già eseguito in configuration.py
 			pass
 
-		if lengths_train is not None:
+		if lengths_train is not None and not sc.preprocessing.legacy_mode:
 			valid_train = np.arange(X_train.shape[1])[None, :] < lengths_train[:, None]
 			fit_data = X_train[valid_train]
 		else:
@@ -754,14 +760,16 @@ def build_scaler(
 
 		scaler.fit(fit_data)
 
-		# Riscrittura dello scaler per il fold corrente solo in modalità di addestramento.
-		if rc.launch.exec_mode_train:
-			atomic_write(
-				fold_scaler_path,
-				lambda stream: pickle.dump(scaler, stream)
-			)
+		# Sceglie il percorso appropriato in base alla modalità di esecuzione.
+		target = fold_scaler_path if rc.launch.exec_mode_train else save_path
+		if target is not None:
+			target.parent.mkdir(parents=True, exist_ok=True)
+			atomic_write(target, lambda stream: pickle.dump(scaler, stream))
 
-		# end if exec_mode_train
+		if not rc.launch.exec_mode_train:
+			print(f"\nScaler salvato in {target}")
+
+		# end if scaler
 
 	return scaler
 
@@ -1195,6 +1203,7 @@ def compute_data_loaders(
 		X_raw, y_encoded, metadata,
 		train_indices, val_indices, test_indices,
 		fold_scaler_path,
+		scaler_save_path,
 		num_classes, pin_memory, dtype,
 		sc: SessionConfig,
 		rc: RuntimeConfig,
@@ -1239,7 +1248,7 @@ def compute_data_loaders(
 	#	Oppure, se disponibile, recupera lo scaler associato al checkpoint del fold corrente.
 
 	# Utilizza i dati di training e le lunghezze reali dei flussi.
-	scaler = build_scaler(X_train, lengths_train, fold_scaler_path, sc, rc)
+	scaler = build_scaler(X_train, lengths_train, fold_scaler_path, scaler_save_path, sc, rc)
 
 	#	------------------------------------------------------------	#
 	#	Applicazione della strategia di data preprocessing.
@@ -1266,14 +1275,14 @@ def compute_data_loaders(
 
 		else:
 			X_proc = features[:, :height, :].astype(np.float32, copy=True)
-
 			X_proc = X_proc.reshape(-1, width)
 			X_proc = scaler.transform(X_proc)
 			X_proc = X_proc.reshape(-1, height, width)
 
 			# Applicazione della maschera per azzerare i valori non validi.
-			valid = np.arange(height)[None, :] < lengths[:, None]
-			X_proc[~valid] = 0.0
+			if not sc.preprocessing.legacy_mode:
+				valid = np.arange(height)[None, :] < lengths[:, None]
+				X_proc[~valid] = 0.0
 
 		#	################################################################	#
 
@@ -1385,12 +1394,16 @@ def prepare_data_pipeline(
 
 	#	-----------------------------------------------------------------	#
 
-	def prepare_fold(fold_index: int, artifact_dir: Path):
+	def prepare_fold(fold_index: int, artifact_dir: Path, output_dir: Path = None):
 		""" Prepara gli indici e i loader del fold richiesto. """
 
-		# Inizializzazione
 		fold_splits_path = artifact_dir / "split_indices.npz"
 		fold_scaler_path = artifact_dir / "scaler.pkl"
+
+		# In valutazione, gli artefatti rigenerati vanno nella nuova sessione, mai nel checkpoint.
+		new_splits_path = output_dir / "split_indices.npz" if output_dir is not None else None
+		new_scaler_path = output_dir / "scaler.pkl" if output_dir is not None else None
+
 		num_classes = len(class_names)
 		pin_memory = device.type == "cuda"
 
@@ -1433,11 +1446,15 @@ def prepare_data_pipeline(
 					"Non è possibile garantire gli split dell'esperimento originale."
 				)
 
+			if new_splits_path is not None:
+				atomic_write(new_splits_path, lambda stream: np.savez_compressed(stream, **indices))
+
 		# Calcolo dei data loader per il fold corrente.
 		loaders = compute_data_loaders(
 			X_raw, y_encoded, metadata,
 			indices["train"], indices["val"], indices["test"],
 			fold_scaler_path,
+			new_scaler_path,
 			num_classes, pin_memory, dtype,
 			sc, rc,
 		)
