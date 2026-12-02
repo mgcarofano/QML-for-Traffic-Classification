@@ -78,12 +78,14 @@ def get_flowpic_dir() -> Path:
 
 	from dataclasses import asdict
 
-	p = Path(session_config.dataset.path)
-	parts = p.parts
+	dataset_relative_path = Path(runtime_config.launch.dataset)
+	dataset_path = dataset_relative_path.parent
+
+	parts = dataset_path.parts
 
 	if "mirage" not in parts:
 		raise ValueError(
-			f"Il percorso '{session_config.dataset.path}' non contiene la cartella 'mirage'.\n"
+			f"Il percorso '{dataset_path}' non contiene la cartella 'mirage'.\n"
 			"Assicurati di fornire un percorso valido che contenga 'mirage'."
 		)
 
@@ -146,8 +148,8 @@ def allocate_session(start_time: int, results_dir="Results") -> tuple[str, Path]
 
 	# Nome del dataset da aggiungere al percorso dei risultati.
 	dataset_dir_str = str(
-		session_config.dataset.path 
-		if not runtime_config.flags.is_flowpic 
+		Path(runtime_config.launch.dataset).parent
+		if not runtime_config.flags.is_flowpic
 		else get_flowpic_dir()
 	).replace('/', '-')
 
@@ -320,7 +322,7 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 #	####################################################################	#
 #	Configurazione dei componenti di addestramento.
 
-def init_model(device, dtype, fold_index: int, num_classes: int):
+def init_model(device, dtype, fold_index: int, num_classes: int, input_shape: tuple):
 	"""Inizializza e restituisce il modello selezionato. Il blocco classico utilizza il dispositivo e la precisione specificati, mentre il blocco quantum utilizza CPU/float64.
 
 	Args:
@@ -328,6 +330,7 @@ def init_model(device, dtype, fold_index: int, num_classes: int):
 		dtype: Precisione numerica per la parte classica.
 		fold_index (int): Indice del fold corrente per la cross-validation.
 		num_classes (int): Numero di classi per la classificazione.
+		input_shape (tuple): La forma dell'input del modello (height, width).
 
 	Returns:
 		Il modello inizializzato.
@@ -355,17 +358,25 @@ def init_model(device, dtype, fold_index: int, num_classes: int):
 	#	################################################################	#
 	#	Scelta e istanziazione del modello.
 
+	height, width = input_shape
+
+	if session_config.model.is_legacy and runtime_config.flags.is_flowpic:
+		raise NotImplementedError(
+			"Errore nel caricamento del modello. \n"
+			"I modelli legacy non supportano input di tipo 'flowpic'.",
+		)
+
 	if not session_config.model.is_legacy:
 		model : _BaseModel = select_model(
-			num_classes, fold_seed,
+			num_classes, fold_seed, input_shape,
 			session_config, runtime_config
 		)
 
 	elif session_config.model.is_legacy:
 		model = select_model_legacy(
 			model_name=session_config.model.name,
-			n_features=session_config.dataset.n_features,
-			n_packets=session_config.dataset.n_packets,
+			n_features=width,
+			n_packets=height,
 			num_classes=num_classes,
 			n_layers=session_config.model.quantum.q_layers,
 			n_qubits=session_config.model.quantum.n_qubits,
@@ -609,7 +620,7 @@ def get_model_info(model) -> str:
 
 	return (
 		"Informazioni sul dataset: \n"
-		f"{session_config.dataset!r} | Classes: {model.num_classes} \n\n"
+		f"[DATASET] {runtime_config.launch.dataset} | Classes: {model.num_classes} \n\n"
 
 		"Modello selezionato: \n"
 		f"{session_config.model!r} \n"
@@ -789,12 +800,12 @@ def main(terminal_log: TerminalLog):
 	# Percorso completo del dataset da caricare.
 	dataset_path = Path(
 		"Dataset",
-		session_config.dataset.path
+		Path(runtime_config.launch.dataset).parent
 		if not runtime_config.flags.is_flowpic
 		else get_flowpic_dir()
 	)
 
-	folds, class_names, prepare_fold = prepare_data_pipeline(
+	folds, class_names, input_shape, prepare_fold = prepare_data_pipeline(
 		dataset_path, labels_map_path, reference_labels_path,
 		device, dtype,
 		session_config, runtime_config,
@@ -898,7 +909,7 @@ def main(terminal_log: TerminalLog):
 		#	------------------------------------------------------------	#
 		#	Inizializzazione del modello.
 
-		model = init_model(device, dtype, fold_index, num_classes)
+		model = init_model(device, dtype, fold_index, num_classes, input_shape)
 
 		# Stampa e salvataggio delle informazioni sul modello.
 		if fold_index == 0:

@@ -310,58 +310,6 @@ def _apply_cli(config, args: Namespace, prefix: str = ""):
 #	Configurazione dei parametri di sessione.
 
 @dataclass(frozen=True)
-class DatasetConfig:
-	path: str
-	""" Path to the dataset file. """
-	
-	name: str
-	""" Name of the dataset file. """
-	
-	n_packets: int
-	""" Number of packets to consider in each flow. This is used to limit the number of packets when processing the dataset. This do not represent an actual dimension of the dataset for the input to the model. """
-	
-	n_features: int
-	""" Number of features for each packet in the dataset. This do not represent an actual dimension of the dataset for the input to the model. """
-
-	@classmethod
-	def from_defaults(cls) -> "DatasetConfig":
-		return cls(
-			path= "mirage/2019",
-			name= "mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata",
-			n_packets= 100,
-			n_features= 4,
-		)
-
-		# end
-
-	@classmethod
-	def from_args(cls, args: Namespace) -> "DatasetConfig":
-		return replace(
-			cls.from_defaults(),
-			**_overrides(cls, args, "dataset"),
-		)
-
-	def __post_init__(self) -> None:
-		object.__setattr__(self, "n_packets", check_positive_int(self.n_packets, "n_packets"))
-		object.__setattr__(self, "n_features", check_positive_int(self.n_features, "n_features"))
-
-		if not self.path:
-			raise ValueError("Percorso del dataset non definito.")
-		if not self.name:
-			raise ValueError("Nome del dataset non definito.")
-
-		# end
-
-	def __repr__(self) -> str:
-		return \
-			f"[DATASET] Path: {self.path}/{self.name}\n" \
-			f"          Limit: {self.n_packets} packets, {self.n_features} features"
-
-		# end
-
-	# end class
-
-@dataclass(frozen=True)
 class PreprocessingConfig:
 	strategy: str
 	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
@@ -1087,6 +1035,9 @@ class LaunchConfig:
 	source_session_id: str | None
 	""" Identifier for the 'config.json' file to load. Successive evaluation will resolve checkpoint ancestry at runtime. """
 
+	dataset: str
+	""" Relative path to the dataset directory. """
+
 	exec_mode_train: bool
 	""" Whether to execute the training loop (True) or only run validation on a pre-saved model (False). """
 
@@ -1108,6 +1059,7 @@ class LaunchConfig:
 
 		return cls(
 			source_session_id= None,
+			dataset= "mirage/2019/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata",
 			exec_mode_train= True,
 			requested_device= "auto",
 			requested_dtype= "float32",
@@ -1241,6 +1193,8 @@ class LaunchConfig:
 			"[LAUNCH] " \
 			f"{mode_str}" \
 			f"{session_id_str}" \
+			"\n[DATASET] " \
+			f"{self.dataset}" \
 			"\n[REQUESTED] " \
 			f"Device: {self.requested_device} | " \
 			f"Data type: {self.requested_dtype} | " \
@@ -1321,7 +1275,6 @@ class EnvironmentConfig:
 
 @dataclass(frozen=True)
 class SessionConfig:
-	dataset: DatasetConfig
 	preprocessing: PreprocessingConfig
 	traffic: TrafficConfig
 	kfold: CrossValidationConfig
@@ -1336,7 +1289,6 @@ class SessionConfig:
 		optimizer = OptimizerConfig.from_defaults()
 
 		return cls(
-			dataset=DatasetConfig.from_defaults(),
 			preprocessing=PreprocessingConfig.from_defaults(),
 			traffic=TrafficConfig.from_defaults(),
 			kfold=CrossValidationConfig.from_defaults(),
@@ -1365,7 +1317,6 @@ class SessionConfig:
 			optimizer = OptimizerConfig.from_args(args)
 
 			return cls(
-				dataset=DatasetConfig.from_args(args),
 				preprocessing=PreprocessingConfig.from_args(args),
 				traffic=TrafficConfig.from_args(args),
 				kfold=CrossValidationConfig.from_args(args),
@@ -1394,7 +1345,7 @@ class SessionConfig:
 				raise ValueError("La configurazione deve essere rappresentata da un oggetto JSON.")
 
 			required_sections = {
-				"dataset", "preprocessing",
+				"preprocessing",
 				"traffic", "kfold", "training",
 				"optimizer", "scheduler", "loss", "model",
 			}
@@ -1420,7 +1371,6 @@ class SessionConfig:
 				quantum_dict = model_dict.get("quantum")
 				model_dict["quantum"] = QuantumConfig(**quantum_dict) if quantum_dict is not None else None
 
-				dataset = DatasetConfig(**session_dict["dataset"])
 				preprocessing = PreprocessingConfig(**session_dict["preprocessing"])
 				kfold = CrossValidationConfig(**session_dict["kfold"])
 				training = TrainingConfig(**session_dict["training"])
@@ -1435,7 +1385,6 @@ class SessionConfig:
 				raise ValueError(f"Struttura del file di configurazione non valida: {e}") from e
 
 			return cls(
-				dataset=dataset,
 				preprocessing=preprocessing,
 				traffic=traffic,
 				kfold=kfold,
@@ -1469,7 +1418,6 @@ class SessionConfig:
 	def __repr__(self) -> str:
 		return \
 			"[SESSION INFORMATION]\n" \
-			f"{self.dataset!r}\n" \
 			f"{self.preprocessing!r}\n" \
 			f"{self.kfold!r}\n" \
 			f"{self.training!r}\n" \

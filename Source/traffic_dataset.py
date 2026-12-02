@@ -34,7 +34,6 @@ from Source.utils import \
 	check_integer_array, \
 	check_positive_int, \
 	custom_tqdm
-from Source.models import get_model_input_shape
 
 #   ########################################################################    #
 #	Funzioni di analisi e conversione del traffico di rete mobile
@@ -168,7 +167,7 @@ def mirage_pickle_converter(
 	#   ####################################################################    #
 	#   INIZIALIZZAZIONE
 
-	file_path = Path(f"{sc.dataset.path}/{sc.dataset.name}.pickle")
+	file_path = Path(f"{rc.launch.dataset}.pickle")
 	if rc.flags.debug:
 		print(f"[DEBUG] Inizio conversione del file: {file_path}")
 
@@ -942,6 +941,8 @@ def load_dataset(
 		tuple[np.ndarray, np.ndarray, pd.DataFrame, list]: Una tupla contenente i dati dei flussi (X_raw), il vettore di etichette codificate (y_encoded) e i relativi metadati (metadata), insieme ai nomi delle classi (class_names).
 	"""
 
+	dataset_name = Path(rc.launch.dataset).stem
+
 	#	################################################################	#
 	#	Verifica dei parametri
 
@@ -971,7 +972,7 @@ def load_dataset(
 
 	if not rc.flags.is_flowpic:
 
-		pickle_path = dataset_path / f"{sc.dataset.name}.pickle"
+		pickle_path = dataset_path / f"{dataset_name}.pickle"
 
 		# Il file pickle contiene due oggetti salvati in sequenza:
 		# 1. X_raw : i dati numerici dei flussi di traffico, in formato numpy array.
@@ -1009,8 +1010,8 @@ def load_dataset(
 
 	elif rc.flags.is_flowpic:
 
-		npz_path = dataset_path / f"{sc.dataset.name}.npz"
-		meta_path = dataset_path / f"{sc.dataset.name}.csv"
+		npz_path = dataset_path / f"{dataset_name}.npz"
+		meta_path = dataset_path / f"{dataset_name}.csv"
 
 		if not npz_path.is_file() or not meta_path.is_file():
 			# Se i file precomputati non esistono, vengono generati utilizzando mirage_pickle_converter().
@@ -1068,23 +1069,21 @@ def load_dataset(
 			"Dati e etichette non sono allineati."
 		)
 
-	height, width = get_model_input_shape(sc, rc)
-
 	if not rc.flags.is_flowpic:
-		expected = (height, width)
-		if X_raw.ndim != 3 or X_raw.shape[2] != width or X_raw.shape[1] < height:
+		if X_raw.ndim != 3 or min(X_raw.shape[1:]) < 1:
 			raise ValueError(
 				"Formato del dataset Mirage non valido. \n"
-				f"Atteso: (N, T >= {expected}), "
+				f"Atteso: dimensioni positive. "
 				f"Ricevuto: {X_raw.shape}."
 			)
 		
-		X_raw = np.ascontiguousarray(X_raw[:, :height, :], dtype=np.float32)
+		X_raw = np.ascontiguousarray(X_raw, dtype=np.float32)
 		if not np.isfinite(X_raw).all():
 			raise ValueError("Errore nel calcolo del dataset Mirage: valori non finiti.")
 		
 	elif rc.flags.is_flowpic:
-		expected = (1, height, width)
+		dim = sc.traffic.mtu // sc.traffic.bin_size
+		expected = (1, dim, dim)
 		if X_raw.ndim != 4 or tuple(X_raw.shape[1:]) != expected:
 			raise ValueError(
 				"Formato del dataset Flowpic non valido. \n"
@@ -1093,7 +1092,10 @@ def load_dataset(
 			)
 		
 		if not np.isfinite(X_raw).all() or np.any(X_raw < 0):
-			raise ValueError("Errore nel calcolo del dataset Flowpic: valori non finiti o negativi.")
+			raise ValueError(
+				"Errore nel calcolo del dataset Flowpic: "
+				"valori non finiti o negativi."
+			)
 
 		# end if
 
@@ -1231,12 +1233,18 @@ def compute_data_loaders(
 	lengths_test = None
 
 	if not rc.flags.is_flowpic:
-		real_lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
-		lengths = np.minimum(real_lengths, sc.dataset.n_packets)
-		if np.any(lengths < 1):
+		lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
+		if np.any((lengths < 1)):
 			raise ValueError(
 				"Errore nel caricamento del vettore delle lunghezze: \n"
 				"Ogni flusso Mirage deve contenere almeno un pacchetto reale."
+			)
+
+		height = X_raw.shape[1]
+		if np.any((lengths > height)):
+			raise ValueError(
+				"Errore nel caricamento del vettore delle lunghezze: \n"
+				"Ogni flusso Mirage non può contenere più pacchetti reali dell'altezza del tensore. \n"
 			)
 		
 		lengths_train = lengths[train_indices]
@@ -1257,32 +1265,20 @@ def compute_data_loaders(
 		""" Applica il preprocessing ai dati utilizzando lo scaler specificato, lavorando solo sulle lunghezze valide dei campioni. """
 
 		# Recupera l'altezza e la larghezza dell'input del modello.
-		height, width = get_model_input_shape(sc, rc)
+		X_shape = features.shape
+		height = X_shape[1]
+		width = X_shape[-1]
 
-		#	################################################################	#
-		#	Caso FlowPic: tensore 4D (N, 1, H, W) senza vettore lengths.
+		X_proc = features.astype(np.float32, copy=True)
+		X_proc = X_proc.reshape(-1, width)
+		X_proc = scaler.transform(X_proc)
+		X_proc = X_proc.reshape(X_shape)
 
-		if rc.flags.is_flowpic:
-			X_proc = features[:, :, :height, :width].astype(np.float32, copy=True)
-			X_shape = X_proc.shape
-
-			X_proc = X_proc.reshape(-1, width)
-			X_proc = scaler.transform(X_proc)
-			X_proc = X_proc.reshape(X_shape)
-
-		#	################################################################	#
-		#	Caso Mirage: tensore 3D (N, H, W) con mascheramento tramite lengths.
-
-		else:
-			X_proc = features[:, :height, :].astype(np.float32, copy=True)
-			X_proc = X_proc.reshape(-1, width)
-			X_proc = scaler.transform(X_proc)
-			X_proc = X_proc.reshape(-1, height, width)
-
-			# Applicazione della maschera per azzerare i valori non validi.
-			if sc.preprocessing.apply_length_mask:
-				valid = np.arange(height)[None, :] < lengths[:, None]
-				X_proc[~valid] = 0.0
+		# Caso Mirage: tensore 3D (N, H, W) con mascheramento tramite lengths.
+		# Applicazione della maschera per azzerare i valori non validi, se richiesta.
+		if lengths is not None and sc.preprocessing.apply_length_mask:
+			valid = np.arange(height)[None, :] < lengths[:, None]
+			X_proc[~valid] = 0.0
 
 		#	################################################################	#
 
@@ -1378,7 +1374,7 @@ def prepare_data_pipeline(
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Returns:
-		tuple: la lista degli indici dei fold, i nomi delle classi ordinati per ID e la funzione prepare_fold che costruisce gli split Train / Val / Test e restituisce gli indici e i DataLoader corrispondenti.
+		tuple: la lista degli indici dei fold, i nomi delle classi ordinati per ID, la forma dell'input del modello, la funzione prepare_fold che costruisce gli split Train / Val / Test e restituisce gli indici e i DataLoader corrispondenti.
 	"""
 
 	#	-----------------------------------------------------------------	#
@@ -1388,6 +1384,8 @@ def prepare_data_pipeline(
 		dataset_path, labels_map_path, reference_labels_path,
 		sc, rc
 	)
+
+	input_shape = (X_raw.shape[-2], X_raw.shape[-1])
 
 	# Generazione degli split per la cross-validation.
 	folds = split_dataset(X_raw, y_encoded, sc, rc)
@@ -1465,6 +1463,6 @@ def prepare_data_pipeline(
 
 	#	-----------------------------------------------------------------	#
 
-	return folds, class_names, prepare_fold
+	return folds, class_names, input_shape, prepare_fold
 
 	# end

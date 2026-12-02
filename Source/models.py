@@ -341,30 +341,6 @@ def select_quantum_device(dev_name, n_qubits, random_seed):
 
 	# end
 
-def get_model_input_shape(
-		sc: "SessionConfig",
-		rc: "RuntimeConfig"
-	) -> tuple[int, int]:
-	"""Restituisce la forma dell'input del modello come (altezza, larghezza).
-
-	Args:
-		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
-		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
-
-	Returns:
-		tuple[int, int]: La forma dell'input del modello (altezza, larghezza).
-	"""
-
-	# Per dataset di tipo Flowpic composto da istogrammi 2D, la dimensione dell'input è determinata dal rapporto tra MTU e bin_size.
-	if rc.flags.is_flowpic:
-		dim = sc.traffic.mtu // sc.traffic.bin_size
-		return (dim, dim)
-
-	# Per dataset di tipo Mirage composto da sequenze di pacchetti, la dimensione dell'input è determinata dal numero di pacchetti e dal numero di caratteristiche per pacchetto del biflusso.
-	return (sc.dataset.n_packets, sc.dataset.n_features)
-
-	# end
-
 def mask_rows(x, lengths):
 	"""Applica la maschera per gestire i padding nelle sequenze di pacchetti.
 
@@ -1247,6 +1223,7 @@ MODEL_REGISTRY = {
 def select_model(
 		num_classes: int,
 		random_seed: int,
+		input_shape: tuple,
 		sc: "SessionConfig",
 		rc: "RuntimeConfig",
 	) -> nn.Module:
@@ -1255,6 +1232,7 @@ def select_model(
 	Args:
 		num_classes (int): Numero di classi per la classificazione.
 		random_seed (int): Il seme casuale da utilizzare per la riproducibilità.
+		input_shape (tuple): La forma dell'input del modello (height, width).
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
@@ -1272,7 +1250,7 @@ def select_model(
 			f'Modello {sc.model.name} non supportato.\n'
 			f'Modelli disponibili: {", ".join(tuple(MODEL_REGISTRY))}.') from exc
 
-	height, width = get_model_input_shape(sc, rc)
+	height, width = input_shape
 	input_kind = "flowpic" if rc.flags.is_flowpic else "mirage"
 	
 	params = dict(
