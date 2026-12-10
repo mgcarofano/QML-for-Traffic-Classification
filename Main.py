@@ -68,7 +68,8 @@ import warnings
 from Source.utils import \
 	parse_seconds, \
 	check_positive_int, \
-	check_seconds
+	check_seconds, \
+	atomic_dump_command
 
 #	####################################################################	#
 #	Calcolo dei parametri di esecuzione e dei percorsi di output.
@@ -730,6 +731,10 @@ def main(terminal_log: TerminalLog):
 
 	# Identificatore della sessione corrente e directory di output corrispondente.
 	session_id, output_dir = allocate_session(total_start_time)
+
+	# Salvataggio del comando Python dell'esperimento.
+	atomic_dump_command(output_dir / "command.log")
+
 	device = runtime_config.launch.resolve_device()
 	dtype = runtime_config.launch.resolve_dtype()
 

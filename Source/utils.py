@@ -12,6 +12,7 @@
 
 from pathlib import Path
 from tqdm import tqdm
+from shlex import quote
 
 import io
 import json
@@ -266,7 +267,19 @@ def atomic_dump_text(path: Path, text: str) -> None:
     """
 
     payload = text.encode("utf-8")
+    atomic_write(path, lambda stream: stream.write(payload))
 
+    # end
+
+def atomic_dump_command(path: Path) -> None:
+    """Salva il comando Python che ha avviato l'esperimento, delegando la scrittura alla funzione atomic_write().
+
+    Args:
+        path (Path): _description_
+    """
+
+    command = " ".join(quote(arg) for arg in [sys.executable] + sys.argv)
+    payload = command.encode("utf-8")
     atomic_write(path, lambda stream: stream.write(payload))
 
     # end

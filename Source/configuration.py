@@ -808,7 +808,7 @@ class LossConfig:
 				"Loss disponibili: ['CrossEntropy', 'WeightedCrossEntropy']."
 			)
 
-		# # FOCAL LOSS: disabilitata
+		# FOCAL LOSS: disabilitata
 		if self.name == "Focal":
 			if self.focal_alpha is None:
 				raise ValueError("Il parametro 'focal_alpha' deve essere specificato per la Focal Loss.")
@@ -932,7 +932,7 @@ class ModelConfig:
 		return cls(
 			name= "baseline",
 			is_legacy= False,
-			input= "mirage",
+			input_kind= "mirage",
 			quantum= None
 		)
 
