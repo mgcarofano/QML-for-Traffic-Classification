@@ -149,7 +149,7 @@ def allocate_session(start_time: int, results_dir="Results") -> tuple[str, Path]
 	# Nome del dataset da aggiungere al percorso dei risultati.
 	dataset_dir_str = str(
 		Path(runtime_config.launch.dataset).parent
-		if not runtime_config.flags.is_flowpic
+		if not session_config.model.is_flowpic
 		else get_flowpic_dir()
 	).replace('/', '-')
 
@@ -360,7 +360,7 @@ def init_model(device, dtype, fold_index: int, num_classes: int, input_shape: tu
 
 	height, width = input_shape
 
-	if session_config.model.is_legacy and runtime_config.flags.is_flowpic:
+	if session_config.model.is_legacy and session_config.model.is_flowpic:
 		raise NotImplementedError(
 			"Errore nel caricamento del modello. \n"
 			"I modelli legacy non supportano input di tipo 'flowpic'.",
@@ -616,7 +616,7 @@ def get_model_info(model) -> str:
 	input_str = \
 		f"{model.input_kind}, {model.input_height}x{model.input_width}" \
 		if not model.is_legacy \
-		else f"{'flowpic' if runtime_config.flags.is_flowpic else 'mirage'}, {model.n_packets}x{model.n_features}"
+		else f"{session_config.model.input_kind}, {model.n_packets}x{model.n_features}"
 
 	return (
 		"Informazioni sul dataset: \n"
@@ -801,7 +801,7 @@ def main(terminal_log: TerminalLog):
 	dataset_path = Path(
 		"Dataset",
 		Path(runtime_config.launch.dataset).parent
-		if not runtime_config.flags.is_flowpic
+		if not session_config.model.is_flowpic
 		else get_flowpic_dir()
 	)
 

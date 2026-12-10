@@ -921,6 +921,9 @@ class ModelConfig:
 	is_legacy: bool
 	""" Whether to enable legacy mode for backward compatibility. """
 
+	input_kind: str
+	""" Whether to use the FlowPic dataset or the original Mirage dataset. Possible values are `flowpic` or `mirage`: if `flowpic`, generate the FlowPic dataset from raw data using the `traffic_converter` module; if `mirage`, use the original Mirage dataset. """
+
 	quantum: QuantumConfig
 	""" A custom object containing the quantum configuration for the model. Whether the model uses a quantum configuration or not is determined by "is_quantum" property. """
 
@@ -929,6 +932,7 @@ class ModelConfig:
 		return cls(
 			name= "baseline",
 			is_legacy= False,
+			input= "mirage",
 			quantum= None
 		)
 
@@ -950,12 +954,25 @@ class ModelConfig:
 	def is_quantum(self) -> bool:
 		return MODEL_REGISTRY[self.name].is_quantum
 
+	@property
+	def is_flowpic(self) -> bool:
+		return self.input_kind == "flowpic"
+
 	def __post_init__(self) -> None:
 		if self.name not in MODEL_REGISTRY:
 			raise NotImplementedError(
 				f"Modello '{self.name}' non supportato. "
 				f"Modelli disponibili: {sorted(MODEL_REGISTRY)}"
 			)
+
+		if self.input_kind not in ["flowpic", "mirage"]:
+			raise NotImplementedError(
+				f"Tipo di input '{self.input_kind}' non supportato. "
+				"Opzioni disponibili: ['flowpic', 'mirage']."
+			)
+
+		if self.is_legacy and self.name in ["mimetic", "mimetic_payload", "mimetic_header"]:
+			raise ValueError("I modelli MIMETIC non supportano la modalità legacy.")
 
 		if self.is_quantum:
 			if self.quantum is None:
@@ -975,11 +992,11 @@ class ModelConfig:
 	def __repr__(self) -> str:
 		legacy_str = "legacy" if self.is_legacy else "current"
 		model_type = "quantum" if self.is_quantum else "classic"
-		model_params = f"\n{self.quantum!r}" if self.is_quantum else ""
+		q_params = f"\n{self.quantum!r}" if self.is_quantum else ""
 
 		return \
-			f"[MODEL] {self.name} ({model_type}) | Mode: {legacy_str}" \
-			f"{model_params}"
+			f"[MODEL] {self.name} ({model_type}) | Input: {self.input_kind} | Mode: {legacy_str}" \
+			f"{q_params}"
 
 		# end
 
@@ -995,9 +1012,6 @@ class FlagsConfig:
 	
 	debug_cycle: bool
 	""" Whether to enable debug mode inside each cycle of the execution loop in mirage_pickle_converter(). """
-
-	is_flowpic: bool
-	""" Whether to use the FlowPic dataset or the original Mirage dataset. If True, generate the FlowPic dataset from raw data using the `traffic_converter` module. """
 	
 	save_output: bool
 	""" Whether to save optional outputs and the final CV/holdout summary. Config/log and training checkpoint artifacts remain independent of this flag. """
@@ -1007,7 +1021,6 @@ class FlagsConfig:
 		return cls(
 			debug= False,
 			debug_cycle= False,
-			is_flowpic= False,
 			save_output= True,
 		)
 
@@ -1024,7 +1037,7 @@ class FlagsConfig:
 		return \
 			f"[FLAGS] " \
 			f"Print debug? {self.debug} | Print debug in traffic converter? {self.debug_cycle} \n" \
-			f"        Is FlowPic? {self.is_flowpic} | Save output? {self.save_output}"
+			f"        Save output? {self.save_output}"
 	
 		# end
 

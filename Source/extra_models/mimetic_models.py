@@ -17,6 +17,8 @@ from torch import nn
 
 import math
 
+from Source.models import _FeatureClassifier
+
 #	####################################################################	#
 #	Funzioni di utilità (da viciEnzoh/qml-nids)
 
@@ -57,6 +59,7 @@ def get_output_dim(dimension, kernels, strides, dilatation=1, padding='same', re
 
 #	####################################################################	#
 #	Definizione dei modelli per i due tipi di input: PAYLOAD e HEADER.
+#	Definizione del modello multimodale Aceto19MIMETIC.
 
 class Aceto19CNN(nn.Module):
 	"""Wang17-like network used as a single modality by Aceto19 for tests with PAYLOAD input."""
@@ -236,9 +239,6 @@ class Aceto19RNN(nn.Module):
 
 	# end class
 
-#	####################################################################	#
-#	Definizione del modello multimodale Aceto19MIMETIC
-
 class Aceto19MIMETIC(nn.Module):
 	"""MIMETIC multimodal model."""
 
@@ -365,6 +365,213 @@ class Aceto19MIMETIC(nn.Module):
 			return outs
 
 		return out
+
+		# end
+
+	# end class
+
+#	####################################################################	#
+#	Definizione aggiornata dei modelli di Aceto19 per l'integrazione con il framework attuale.
+
+class _MIMETICClassifier(_FeatureClassifier):
+	supported_inputs = frozenset({"mirage"})
+	supported_encoders = frozenset({"mimetic"})
+
+	def __init__(self, input_height, input_width, input_kind, num_classes):
+		super().__init__(
+			input_height, input_width, input_kind, num_classes, encoder_type="mimetic"
+		)
+
+		# end
+
+	def _prepare_payload(self, x):
+		if (
+			not isinstance(x, torch.Tensor)
+			or x.ndim != 3
+			or x.shape[1:] != (1, self.num_bytes)
+			or x.shape[0] == 0
+			or not x.is_floating_point()
+		):
+			raise ValueError(
+				"Errore nel caricamento del PAYLOAD in input: \n"
+				f"Atteso: tensore floating point (B, 1, {self.num_bytes}). \n"
+				f"Ricevuto: {x.shape} di tipo {x.dtype}."
+			)
+
+		return x
+
+		# end
+
+	# end class
+
+class _MIMETICPayloadExtractor(nn.Module):
+	output_dim = 256
+
+	def __init__(self, num_bytes):
+		super().__init__()
+
+		kernel_size = 25
+		pool_size = 3
+
+		valid_size = num_bytes
+		for _ in range(2):
+			valid_size = (valid_size - kernel_size + 1) // pool_size
+
+		use_same = valid_size < 1
+		conv_padding = kernel_size // 2 if use_same else 0
+		pool_padding = pool_size // 2 if use_same else 0
+
+		feature_size = num_bytes
+		for _ in range(2):
+			feature_size += 2 * conv_padding - kernel_size + 1
+			feature_size = (feature_size + 2 * pool_padding) // pool_size
+
+		self.conv1 = nn.Conv1d(1, 16, kernel_size, padding=conv_padding)
+		self.conv2 = nn.Conv1d(16, 32, kernel_size, padding=conv_padding)
+		self.relu = nn.ReLU()
+		self.pool_pad = nn.ConstantPad1d(pool_padding, 0.0) if use_same else nn.Identity()
+		self.pool = nn.MaxPool1d(pool_size, stride=pool_size)
+		self.dropout = nn.Dropout(0.2)
+		self.fc1 = nn.Linear(self.conv2.out_channels * feature_size, self.output_dim)
+
+		# end
+
+	def forward(self, input, lengths=None):
+		out = input
+
+		for conv in (self.conv1, self.conv2):
+			out = conv(out)
+			out = self.relu(out)
+			out = self.pool_pad(out)
+			out = self.pool(out)
+
+		out = out.flatten(start_dim=1)
+		out = self.dropout(out)
+		out = self.fc1(out)
+
+		return out
+
+		# end
+
+	# end class
+
+class _MIMETICHeaderExtractor(nn.Module):
+	output_dim = 256
+
+	def __init__(self, num_packets, num_fields):
+		super().__init__()
+
+		self.gru = nn.GRU(num_fields, 64, batch_first=True, bidirectional=True)
+		self.relu = nn.ReLU()
+		self.dropout = nn.Dropout(0.2)
+		self.fc1 = nn.Linear(num_packets * 128, self.output_dim)
+
+		# end
+
+	def forward(self, input, lengths=None):
+
+		out, _ = self.gru(input[:, 0])
+
+		out = self.relu(out)
+		out = out.flatten(start_dim=1)
+		out = self.dropout(out)
+		out = self.fc1(out)
+
+		return out
+
+		# end
+
+	# end class
+
+class _MIMETICFeatureExtractor(nn.Module):
+	def __init__(self, num_bytes, num_packets, num_fields):
+		super().__init__()
+
+		self.payload = _MIMETICPayloadExtractor(num_bytes)
+		self.header = _MIMETICHeaderExtractor(num_packets, num_fields)
+		self.output_dim = self.payload.output_dim + self.header.output_dim
+
+		# end
+
+	def forward(self, input, lengths=None):
+		payload, header = input
+
+		out_p = self.payload(payload)
+		out_h = self.header(header, lengths)
+		out = torch.cat((out_p, out_h), dim=1)
+
+		return out
+
+		# end
+
+	# end class
+
+class MIMETICPayloadModel(_MIMETICClassifier):
+
+	def __init__(self, input_height, input_width, input_kind, num_classes, num_bytes):
+
+		super().__init__(input_height, input_width, input_kind, num_classes)
+
+		self.num_bytes = num_bytes
+		self.feature_extractor = _MIMETICPayloadExtractor(num_bytes)
+		self.input_adapter = nn.ReLU()
+		self.processing_block = nn.Identity()
+		self.classifier = nn.Linear(self.feature_extractor.output_dim, num_classes)
+
+		# end
+
+	def _prepare_input(self, x, lengths):
+		return self._prepare_payload(x), None
+
+		# end
+
+	# end class
+
+class MIMETICHeaderModel(_MIMETICClassifier):
+
+	def __init__(self, input_height, input_width, input_kind, num_classes):
+
+		super().__init__(input_height, input_width, input_kind, num_classes)
+
+		self.feature_extractor = _MIMETICHeaderExtractor(input_height, input_width)
+		self.input_adapter = nn.ReLU()
+		self.processing_block = nn.Identity()
+		self.classifier = nn.Linear(self.feature_extractor.output_dim, num_classes)
+
+		# end
+
+	# end class
+
+class MIMETICModel(_MIMETICClassifier):
+
+	def __init__(self, input_height, input_width, input_kind, num_classes, num_bytes):
+
+		super().__init__(input_height, input_width, input_kind, num_classes)
+
+		self.num_bytes = num_bytes
+
+		self.feature_extractor = _MIMETICFeatureExtractor(num_bytes, input_height, input_width)
+		self.input_adapter = nn.Sequential(nn.ReLU(), nn.Dropout(0.2))
+		self.processing_block = nn.Sequential(
+			nn.Linear(self.feature_extractor.output_dim, 128),
+			nn.ReLU(),
+			nn.Dropout(0.2),
+		)
+		self.classifier = nn.Linear(128, num_classes)
+
+		# end
+
+	def _prepare_input(self, x, lengths):
+		if not isinstance(x, (tuple, list)) or len(x) != 2:
+			raise ValueError("MIMETIC richiede una coppia (payload, header).")
+
+		payload = self._prepare_payload(x[0])
+		header, lengths = super()._prepare_input(x[1], lengths)
+
+		if payload.shape[0] != header.shape[0]:
+			raise ValueError("PAYLOAD e HEADER devono avere la stessa batch size.")
+
+		return (payload, header), lengths
 
 		# end
 

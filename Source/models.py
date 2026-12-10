@@ -361,6 +361,55 @@ def mask_rows(x, lengths):
 
 	# end
 
+def get_input_dimensions(input_shape: tuple, uses_payload: bool) -> tuple:
+	"""Calcola le dimensioni di input per il modello. Gestisce anche i modelli MIMETIC, che richiedono input separati per payload e header.
+
+	Args:
+		input_shape (_type_): La shape del tensore di input, che può essere (T, F) per header o (T, F, L) per payload.
+		uses_payload (_type_): Indica se il modello richiede l'input del payload (True) o solo dell'header (False).
+
+	Raises:
+		ValueError: Se la shape dell'input non corrisponde a quella prevista per il tipo di modello (payload o header).
+		ValueError: Se la lunghezza del payload non è positiva, quando il modello richiede l'input del payload.
+
+	Returns:
+		tuple: Le dimensioni di input per il modello.
+	"""
+
+	if uses_payload:
+		if len(input_shape) != 3:
+			raise ValueError(
+				"Errore nel caricamento del PAYLOAD in input: \n"
+				f"Input_shape attesa (T, F, L) per PAYLOAD. \n"
+				f"Ricevuto: {input_shape}."
+			)
+	else:
+		if len(input_shape) != 2:
+			raise ValueError(
+				"Errore nel caricamento dell'HEADER in input: \n"
+				f"Input_shape attesa (T, F) per HEADER. \n"
+				f"Ricevuto: {input_shape}."
+			)
+
+		# end if
+
+	height, width = input_shape[:2]
+
+	if uses_payload:
+		num_bytes = input_shape[2]
+
+		if num_bytes < 1:
+			raise ValueError(
+				"Errore nel caricamento del PAYLOAD in input: \n"
+				"La lunghezza del PAYLOAD deve essere positiva."
+			)
+
+		# end if
+
+	return height, width, num_bytes if uses_payload else None
+
+	# end
+
 #	####################################################################	#
 #	Definizione delle classi base per i modelli
 
@@ -371,7 +420,7 @@ class _BaseModel(nn.Module):
 	is_quantum : bool = False
 	apply_length_mask : bool = True
 	supported_inputs = frozenset({"mirage", "flowpic"})
-	supported_encoders = frozenset({"dense", "cnn", "cnnlstm", "resnet"})
+	supported_encoders = frozenset({"dense", "cnn1d", "cnn2d_lstm", "resnet", "room_shambles"})
 
 	def __init__(self, input_height, input_width, input_kind, num_classes, encoder_type):
 
@@ -522,22 +571,22 @@ class _SafeBatchNorm1d(nn.BatchNorm1d):
 
 	# end class
 
-class _SafeBatchNorm2d(nn.BatchNorm2d):
+# class _SafeBatchNorm2d(nn.BatchNorm2d):
 
-	def forward(self, x):
+# 	def forward(self, x):
 
-		if self.training and x.numel() // x.shape[1] == 1:
-			return nn.functional.batch_norm(
-				x, self.running_mean, self.running_var,
-				self.weight, self.bias, training=False,
-				momentum=0.0, eps=self.eps
-			)
+# 		if self.training and x.numel() // x.shape[1] == 1:
+# 			return nn.functional.batch_norm(
+# 				x, self.running_mean, self.running_var,
+# 				self.weight, self.bias, training=False,
+# 				momentum=0.0, eps=self.eps
+# 			)
 
-		return super().forward(x)
+# 		return super().forward(x)
 
-		# end
+# 		# end
 
-	# end class
+# 	# end class
 
 #	####################################################################	#
 #	Definizione degli estrattori di feature
@@ -583,7 +632,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	############################################################	#
 		#	Convoluzione 2D simmetrica + MaxPool + LSTM + media/max pooling.
 
-		if self.encoder_type == "cnnlstm" and input_kind == "flowpic":
+		if self.encoder_type == "cnn2d_lstm" and input_kind == "flowpic":
 
 			# Riduce l'asse delle dimensioni pacchetto (es. da 150 a 8 bin macroscopici)
 			pool_size = 8
@@ -603,7 +652,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	############################################################	#
 		#	Convoluzione 2D + LSTM + selezione ultimo pacchetto.
 
-		elif self.encoder_type == "cnnlstm" and input_kind == "mirage":
+		elif self.encoder_type == "cnn2d_lstm" and input_kind == "mirage":
 
 			lstm_size = 64 * input_width
 
@@ -623,7 +672,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	############################################################	#
 		#	Convoluzione 1D + media temporale mascherata.
 
-		elif self.encoder_type == "cnn":
+		elif self.encoder_type == "cnn1d":
 
 			self.conv1 = nn.Conv1d(input_width, 32, 5, padding=2, bias=False)
 			self.bn1 = _SafeBatchNorm1d(32)
@@ -646,7 +695,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	Inizializzazione.
 
 		# Trasformazione dell'input in base al tipo di input e al numero di dimensioni (1D o 2D).
-		if self.encoder_type == "cnn":
+		if self.encoder_type == "cnn1d":
 			out = input[:, 0].transpose(1, 2)
 		elif self.input_kind == "flowpic":
 			out = input.transpose(-1, -2).contiguous()
@@ -659,7 +708,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		for conv, bn in ((self.conv1, self.bn1), (self.conv2, self.bn2)):
 
 			# Applica il padding solo per convoluzioni 2D.
-			if self.encoder_type == "cnnlstm":
+			if self.encoder_type == "cnn2d_lstm":
 				out = self.pad2d(out)
 
 			out = conv(out)
@@ -667,7 +716,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 			out = self.relu(out)
 
 			# Applica il pooling solo per dataset 2D.
-			if self.encoder_type == "cnnlstm":
+			if self.encoder_type == "cnn2d_lstm":
 				out = self.pool2d(out)
 
 			# Dopo l'esecuzione di ogni blocco convoluzionale, applica la maschera per azzerare i valori di padding.
@@ -678,7 +727,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 			# end for conv, bn
 
 		# Esecuzione del blocco LSTM per convoluzioni 2D o aggregazione per convoluzioni 1D.
-		if self.encoder_type == "cnnlstm":
+		if self.encoder_type == "cnn2d_lstm":
 			out = self.spatial_pool(out)
 			out = out.permute(0, 2, 1, 3).flatten(start_dim=2)
 
@@ -1042,7 +1091,7 @@ class TrafficCNN(_FeatureClassifier):
 
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnn")
+		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnn1d")
 
 		self.feature_extractor = _CNNLSTMFeatureExtractor(
 			self.input_height, self.input_width,
@@ -1065,7 +1114,7 @@ class CNNLSTMModel(_FeatureClassifier):
 
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnnlstm")
+		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnn2d_lstm")
 
 		self.feature_extractor = _CNNLSTMFeatureExtractor(
 			self.input_height, self.input_width,
@@ -1127,10 +1176,10 @@ class _QuantumModel(_FeatureClassifier):
 				if pool_size is not None \
 				else self.input_height * self.input_width
 
-		elif self.encoder_type == "cnn":
+		elif self.encoder_type == "cnn1d":
 			pass
 
-		elif self.encoder_type == "cnnlstm":
+		elif self.encoder_type == "cnn2d_lstm":
 			self.feature_extractor = _CNNLSTMFeatureExtractor(
 				self.input_height, self.input_width,
 				self.input_kind, self.encoder_type
@@ -1182,7 +1231,7 @@ class AmpeCNNLSTMModel(_QuantumModel):
 	"""CNNLSTM -> Linear -> Sigmoid -> Amplitude/QNN/probs -> Linear."""
 
 	embedding = "amplitude"
-	encoder_type = "cnnlstm"
+	encoder_type = "cnn2d_lstm"
 	input_activation = nn.Sigmoid
 
 	# end class
@@ -1201,13 +1250,18 @@ class AngeCNNLSTMModel(_QuantumModel):
 	"""CNNLSTM -> Linear -> pi*tanh -> Angle(X)/QNN/probs -> Linear."""
 
 	embedding = "angle"
-	encoder_type = "cnnlstm"
+	encoder_type = "cnn2d_lstm"
 	input_activation = AngleActivation
 
 	# end class
 
 #	####################################################################	#
 #	Selezione dinamica del modello
+
+from Source.extra_models.mimetic_models import \
+	MIMETICPayloadModel, \
+	MIMETICHeaderModel, \
+	MIMETICModel
 
 MODEL_REGISTRY = {
 	"traffic": TrafficCNN,
@@ -1217,6 +1271,9 @@ MODEL_REGISTRY = {
 	"hybrid_ampe_fixed_probs": AmpeCNNLSTMModel,
 	"ange_probs": AngeDenseModel,
 	"hybrid_ange_probs": AngeCNNLSTMModel,
+	"mimetic_payload": MIMETICPayloadModel,
+	"mimetic_header": MIMETICHeaderModel,
+	"mimetic": MIMETICModel,
 }
 
 def select_model(
@@ -1249,15 +1306,20 @@ def select_model(
 			f'Modello {sc.model.name} non supportato.\n'
 			f'Modelli disponibili: {", ".join(tuple(MODEL_REGISTRY))}.') from exc
 
-	height, width = input_shape
-	input_kind = "flowpic" if rc.flags.is_flowpic else "mirage"
+	height, width, num_bytes = get_input_dimensions(
+		input_shape,
+		uses_payload= model_class in (MIMETICModel, MIMETICPayloadModel)
+	)
 	
 	params = dict(
 		input_height= height,
 		input_width= width,
 		num_classes= num_classes,
-		input_kind= input_kind,
+		input_kind= sc.model.input_kind,
 	)
+
+	if num_bytes is not None:
+		params["num_bytes"] = num_bytes
 
 	if model_class.is_quantum:
 		params.update(

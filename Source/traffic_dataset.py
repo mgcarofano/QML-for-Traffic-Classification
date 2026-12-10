@@ -941,10 +941,8 @@ def load_dataset(
 		tuple[np.ndarray, np.ndarray, pd.DataFrame, list]: Una tupla contenente i dati dei flussi (X_raw), il vettore di etichette codificate (y_encoded) e i relativi metadati (metadata), insieme ai nomi delle classi (class_names).
 	"""
 
-	dataset_name = Path(rc.launch.dataset).stem
-
 	#	################################################################	#
-	#	Verifica dei parametri
+	#	Verifica dei parametri e inizializzazione.
 
 	if not isinstance(dataset_path, Path):
 		raise ValueError(
@@ -953,24 +951,26 @@ def load_dataset(
 			f"Ricevuto: '{type(dataset_path)}'"
 		)
 
-	if not dataset_path.exists():
-		raise ValueError(
-			"Errore nel caricamento del dataset. \n"
-			f"Il percorso del dataset non esiste. \n"
-			f"Ricevuto: '{dataset_path}'"
-		)
-
-	if not dataset_path.is_dir():
-		raise ValueError(
-			"Errore nel caricamento del dataset. \n"
-			f"Il percorso del dataset non è una directory. \n"
-			f"Ricevuto: '{dataset_path}'"
-		)
+	dataset_name = Path(rc.launch.dataset).stem
 
 	#	################################################################	#
 	#	Elaborazione del dataset in formato MIRAGE (sequenza di pacchetti).
 
-	if not rc.flags.is_flowpic:
+	if not sc.model.is_flowpic:
+
+		if not dataset_path.exists():
+			raise ValueError(
+				"Errore nel caricamento del dataset Mirage. \n"
+				f"Il percorso del dataset non esiste. \n"
+				f"Ricevuto: '{dataset_path}'"
+			)
+
+		if not dataset_path.is_dir():
+			raise ValueError(
+				"Errore nel caricamento del dataset Mirage. \n"
+				f"Il percorso del dataset non è una directory. \n"
+				f"Ricevuto: '{dataset_path}'"
+			)
 
 		pickle_path = dataset_path / f"{dataset_name}.pickle"
 
@@ -1008,12 +1008,16 @@ def load_dataset(
 	#	################################################################	#
 	#	Elaborazione del dataset in formato FLOWPIC (istogrammi 2D).
 
-	elif rc.flags.is_flowpic:
+	elif sc.model.is_flowpic:
 
 		npz_path = dataset_path / f"{dataset_name}.npz"
 		meta_path = dataset_path / f"{dataset_name}.csv"
 
 		if not npz_path.is_file() or not meta_path.is_file():
+
+			npz_path.parent.mkdir(parents=True, exist_ok=True)
+			meta_path.parent.mkdir(parents=True, exist_ok=True)
+
 			# Se i file precomputati non esistono, vengono generati utilizzando mirage_pickle_converter().
 			histograms, metadata = mirage_pickle_converter(sc, rc)
 
@@ -1030,14 +1034,32 @@ def load_dataset(
 			print(f"Salvati metadati (di {len(metadata)} righe) in: {meta_path} ")
 
 		else:
+
+			if not dataset_path.exists():
+				raise ValueError(
+					"Errore nel caricamento del dataset Flowpic. \n"
+					f"Il percorso del dataset non esiste. \n"
+					f"Ricevuto: '{dataset_path}'"
+				)
+
+			if not dataset_path.is_dir():
+				raise ValueError(
+					"Errore nel caricamento del dataset Flowpic. \n"
+					f"Il percorso del dataset non è una directory. \n"
+					f"Ricevuto: '{dataset_path}'"
+				)
+
 			# Caricamento degli istogrammi 2D FlowPic precomputati.
 			with np.load(npz_path, allow_pickle=False) as archive:
 				histograms = archive["data"].astype(np.float32, copy=False)
-			print(f"\nCaricato dataset (shape={histograms.shape}) da: {npz_path}")
 
 			# Caricamento dei metadati in formato CSV.
 			metadata = pd.read_csv(meta_path)
+
+			print(f"\nCaricato dataset (shape={histograms.shape}) da: {npz_path}")
 			print(f"Caricati metadati (di {len(metadata)} righe) da: {meta_path} ")
+
+			# end if
 
 		# # Prima di procedere con split/training, si verifica che gli istogrammi e i metadati siano allineati.
 		# if histograms.shape[0] != len(metadata):
@@ -1069,7 +1091,7 @@ def load_dataset(
 			"Dati e etichette non sono allineati."
 		)
 
-	if not rc.flags.is_flowpic:
+	if not sc.model.is_flowpic:
 		if X_raw.ndim != 3 or min(X_raw.shape[1:]) < 1:
 			raise ValueError(
 				"Formato del dataset Mirage non valido. \n"
@@ -1081,7 +1103,7 @@ def load_dataset(
 		if not np.isfinite(X_raw).all():
 			raise ValueError("Errore nel calcolo del dataset Mirage: valori non finiti.")
 		
-	elif rc.flags.is_flowpic:
+	elif sc.model.is_flowpic:
 		dim = sc.traffic.mtu // sc.traffic.bin_size
 		expected = (1, dim, dim)
 		if X_raw.ndim != 4 or tuple(X_raw.shape[1:]) != expected:
@@ -1232,7 +1254,7 @@ def compute_data_loaders(
 	lengths_val = None
 	lengths_test = None
 
-	if not rc.flags.is_flowpic:
+	if not sc.model.is_flowpic:
 		lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
 		if np.any((lengths < 1)):
 			raise ValueError(
