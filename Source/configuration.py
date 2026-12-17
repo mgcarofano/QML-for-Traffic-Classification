@@ -39,6 +39,7 @@ def _overrides(
 	Returns:
 		dict
 	"""
+
 	values = vars(args)
 	overrides = {}
 
@@ -73,6 +74,7 @@ def parse_args(argv= None) -> Namespace:
 	Returns:
 		Namespace: oggetto contenente i valori analizzati della CLI.
 	"""
+
 	parser = ArgumentParser(
 		description="Configurazione degli esperimenti QML.",
 		argument_default=SUPPRESS,
@@ -91,6 +93,7 @@ def parse_args(argv= None) -> Namespace:
 			TypeError: Se il tipo opzionale contiene più di un tipo non nullo.
 			TypeError: Se il tipo di tuple non è supportato.
 		"""
+
 		type_hints = get_type_hints(config_class)
 
 		for field in fields(config_class):
@@ -105,12 +108,7 @@ def parse_args(argv= None) -> Namespace:
 
 			value_type = type_hints[field.name]
 
-			# Le sezioni composte vengono visitate ricorsivamente.
-			if is_dataclass(value_type):
-				add_fields(value_type, argument_name)
-				continue
-
-			# Gestione dei tipi opzionali: int | None, ecc.
+			# Gestione dei tipi opzionali: int | None, QuantumConfig | None, ecc.
 			nullable = type(None) in get_args(value_type)
 
 			if nullable:
@@ -127,6 +125,11 @@ def parse_args(argv= None) -> Namespace:
 					)
 
 				value_type = non_null_types[0]
+
+			# Le sezioni composte (anche opzionali) vengono visitate ricorsivamente.
+			if is_dataclass(value_type):
+				add_fields(value_type, argument_name)
+				continue
 
 			options = {
 				"dest": argument_name,
@@ -167,6 +170,7 @@ def parse_args(argv= None) -> Namespace:
 			elif value_type in (str, int, float):
 				converter = value_type
 
+				# Gestione dei tipi opzionali: int | None, ecc.
 				if nullable:
 					def optional_value(
 						value,
@@ -193,13 +197,20 @@ def parse_args(argv= None) -> Namespace:
 
 			# end
 
-	# Runtime
+	#	----------------------------------------------------------------	#
+	#	Opzioni del parser da mantenere accessibili da terminale.
+
+	# Opzioni CLI per RuntimeConfig
 	# Non registriamo ExecutionConfig ed EnvironmentConfig nel parser: session ID corrente, device effettivo e versioni installate devono descrivere ciò che è stato realmente rilevato, non essere metadati arbitrariamente sovrascrivibili.
 	add_fields(LaunchConfig)
 	add_fields(FlagsConfig)
 
-	# Session
-	add_fields(SessionConfig)
+	# Opzioni CLI per SessionConfig
+	# La ricorsione di add_fields() sa scendere in una dataclass, ma non sa trasformare tuple[BranchConfig, ...] in opzioni CLI. Per questo si registrano le sezioni separatamente. La ricorsione su SessionConfig e ModelConfig rimane, ma parte da radici scelte esplicitamente.
+	# In questo modo, inoltre, per descrivere i singoli branch si può usare solo la struttura del JSON, non una famiglia di flag generati automaticamente per ciascun branch.
+	add_fields(TrafficConfig, "traffic")
+	add_fields(CrossValidationConfig, "kfold")
+	add_fields(BranchConfig, "model")
 
 	return parser.parse_args(argv)
 
@@ -278,26 +289,101 @@ def _apply_cli(config, args: Namespace, prefix: str = ""):
 		name = f"{prefix}.{field.name}" if prefix else field.name
 		value = getattr(config, field.name)
 
-		# Applica ricorsivamente gli override della CLI se il campo è una dataclass annidata.
+		#	------------------------------------------------------------	#
+		#	Gestione della sezione 'quantum'.
+
+		if isinstance(config, BranchConfig) and field.name == "quantum":
+			target_arch = changes.get("architecture", config.architecture)
+			model_class = (
+				MODEL_REGISTRY.get(target_arch)
+				if isinstance(target_arch, str)
+				else None
+			)
+
+			if model_class is not None:
+
+				# Se l’architettura finale è classica, scarta la configurazione quantistica ereditata e ignora gli override quantistici da CLI.
+				if not model_class.is_quantum:
+					changes[field.name] = None
+
+				# Se l’architettura finale è quantistica, il blocco conserva la configurazione JSON già caricata oppure parte dai default, poi applica soltanto i flag presenti.
+				else:
+					changes[field.name] = _apply_cli(
+						value if value is not None else QuantumConfig.from_defaults(),
+						args, name
+					)
+
+			# Si evita che il ramo generico elabori di nuovo quantum.
+			continue
+
+		#	------------------------------------------------------------	#
+		#	Ricorsione per dataclass annidate.
+
 		if is_dataclass(value):
 			changes[field.name] = _apply_cli(value, args, name)
 
-		# Se il campo non è una dataclass, verifica se ci sono override della CLI per i suoi sotto-campi.
+		#	------------------------------------------------------------	#
+		#	Applicazione degli override per campi non-dataclass.
+		#	Verifica se ci sono override della CLI per i suoi sotto-campi.
+
 		elif any(key.startswith(name + ".") for key in vars(args)):
 
-			# Se il sotto-campo non è una dataclass, solleva un errore.
-			# Utilizza la funzione get_type_hints() per trattare correttamente i campi con valore None.
+			# Utilizza la funzione get_type_hints() per estrarre il tipo di dato corretto dei campi (int, str, None, ...) e gestire anche il tipo dataclass da annotazioni opzionali (es. FusionConfig | None).
 			field_type = get_type_hints(type(config))[field.name]
-			if not is_dataclass(field_type):
+			non_null = [t for t in get_args(field_type) if t is not type(None)]
+			target_type = non_null[0] if len(non_null) == 1 else field_type
+
+			# Se il sotto-campo non è una dataclass, solleva un errore.
+			if not is_dataclass(target_type):
 				raise TypeError(f"Sezione CLI non supportata: {name}")
 
 			# Altrimenti, applica ricorsivamente gli override della CLI al sotto-campo.
-			base_section = field_type.from_defaults()
+			base_section = target_type.from_defaults()
 			changes[field.name] = _apply_cli(base_section, args, name)
 
 			# end if
 		
 		# end for
+
+	#	################################################################	#
+	#	ATTENZIONE: per non causare override silenziosi, la risoluzione dei campi calcolati / inter-dipendenti (se non esplicitamente sovrascritti da CLI) è stata commentata. Si preferisce dare la libertà all'utente di modificare tramite JSON o CLI questi due parametri come preferisce. Il calcolo automatico viene lasciato solo nell'inizializzazione di from_defaults().
+
+	# cli_keys = vars(args)
+
+	# # TrainingConfig.patience dipende da TrainingConfig.epochs
+	# if isinstance(config, TrainingConfig):
+	# 	epochs_key = f"{prefix}.epochs" if prefix else "epochs"
+	# 	patience_key = f"{prefix}.patience" if prefix else "patience"
+
+	# 	if epochs_key in cli_keys and patience_key not in cli_keys:
+	# 		new_epochs = changes.get("epochs", config.epochs)
+	# 		changes["patience"] = TrainingConfig.from_defaults(epochs=new_epochs).patience
+
+	# # SchedulerConfig.max_lr dipende da OptimizerConfig.learning_rate
+	# if isinstance(config, (JointTrainingConfig, BranchConfig)):
+	# 	lr_key = f"{prefix}.optimizer.learning_rate" if prefix else "optimizer.learning_rate"
+	# 	max_lr_key = f"{prefix}.scheduler.max_lr" if prefix else "scheduler.max_lr"
+
+	# 	if lr_key in cli_keys and max_lr_key not in cli_keys:
+	# 		updated_opt = changes.get("optimizer", config.optimizer)
+	# 		updated_sched = changes.get("scheduler", config.scheduler)
+
+	# 		# Dentro il ramo di JointTrainingConfig o BranchConfig non esiste la chiave "max_lr", quindi la modifica va applicata a tutta l'istanza di SchedulerConfig.
+	# 		changes["scheduler"] = replace(
+	# 			updated_sched,
+	# 			max_lr=SchedulerConfig.from_defaults(updated_opt.learning_rate).max_lr,
+	# 		)
+
+	# BranchConfig.quantum dipende da BranchConfig.architecture
+	# ATTENZIONE: in parse_args(), BranchConfig non è registrato per generare flag --architecture. Questo controllo è demandato al metodo __post_init__() di BranchConfig che verifica se esiste una configurazione quantistica valida in caso di architettura quantistica oppure la rifiuta in caso di architettura classica.
+	# if isinstance(config, BranchConfig):
+	# 	new_arch = changes.get("architecture", config.architecture)
+	# 	is_quantum = MODEL_REGISTRY[new_arch].is_quantum
+
+	# 	if not is_quantum:
+	# 		changes["quantum"] = None
+	# 	elif changes.get("quantum", config.quantum) is None:
+	# 		changes["quantum"] = QuantumConfig.from_defaults()
 
 	#	################################################################	#
 	#	Restituisce la configurazione aggiornata con gli override della CLI applicati.
@@ -307,50 +393,7 @@ def _apply_cli(config, args: Namespace, prefix: str = ""):
 	# end
 
 #	####################################################################	#
-#	Configurazione dei parametri di sessione.
-
-@dataclass(frozen=True)
-class PreprocessingConfig:
-	strategy: str
-	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
-
-	apply_length_mask: bool
-	""" Whether to apply length mask during preprocessing. """
-
-	@classmethod
-	def from_defaults(cls) -> "PreprocessingConfig":
-		return cls(
-			strategy= "MinMax",
-			apply_length_mask= True,
-		)
-
-		# end
-
-	@classmethod
-	def from_args(cls, args: Namespace) -> "PreprocessingConfig":
-		return replace(
-			cls.from_defaults(),
-			**_overrides(cls, args, "preprocessing"),
-		)
-
-	def __post_init__(self) -> None:
-		if not self.strategy:
-			raise ValueError("Strategia di preprocessing non definita.")
-
-		if self.strategy not in ["MinMax", "Log1p"]:
-			raise NotImplementedError(
-				f"Strategia di preprocessing non supportata: {self.strategy}\n"
-				"Strategie disponibili: ['MinMax', 'Log1p']."
-			)
-
-		# end
-
-	def __repr__(self) -> str:
-		return f"[PREPROCESSING] Strategy: {self.strategy} | Apply length mask? {self.apply_length_mask}"
-
-		# end
-
-	# end class
+#	Configurazione dei parametri di campionamento e splitting
 
 @dataclass(frozen=True)
 class TrafficFiltersConfig:
@@ -532,6 +575,54 @@ class CrossValidationConfig:
 
 	# end class
 
+#	####################################################################	#
+#	Configurazione dei parametri dell'architettura
+
+@dataclass(frozen=True)
+class PreprocessingConfig:
+	strategy: str
+	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
+
+	apply_length_mask: bool
+	""" Whether to apply length mask during preprocessing. """
+
+	@classmethod
+	def from_defaults(cls) -> "PreprocessingConfig":
+		return cls(
+			strategy= "MinMax",
+			apply_length_mask= True,
+		)
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "PreprocessingConfig":
+		return replace(
+			cls.from_defaults(),
+			**_overrides(cls, args, "model.preprocessing"),
+		)
+
+		# end
+
+	def __post_init__(self) -> None:
+		if not self.strategy:
+			raise ValueError("Strategia di preprocessing non definita.")
+
+		if self.strategy not in ["MinMax", "Log1p"]:
+			raise NotImplementedError(
+				f"Strategia di preprocessing non supportata: {self.strategy}\n"
+				"Strategie disponibili: ['MinMax', 'Log1p']."
+			)
+
+		# end
+
+	def __repr__(self) -> str:
+		return f"[PREPROCESSING] Strategy: {self.strategy} | Apply length mask? {self.apply_length_mask}"
+
+		# end
+
+	# end class
+
 @dataclass(frozen=True)
 class TrainingConfig:
 	epochs: int
@@ -546,25 +637,20 @@ class TrainingConfig:
 	monitored_metric: str
 	""" Name of the metric to monitor for early stopping. """
 	
-	patience: int
+	patience: int | None
 	""" Number of epochs to wait for improvement before stopping training. Default is None, meaning it will be automatically calculated based on the total number of epochs. """
 
 	min_delta: float
 	""" Minimum change in the monitored metric to qualify as an improvement. Default is 0.001. """
 
 	@classmethod
-	def from_defaults(cls, epochs = 40, patience = None) -> "TrainingConfig":
-
-		patience = \
-			patience if patience is not None \
-			else max(5, epochs // 10) if epochs <= 100 else 10
-
+	def from_defaults(cls, epochs = 40) -> "TrainingConfig":
 		return cls(
 			epochs= epochs,
 			batch_size= 50,
 			early_stopping= True,
 			monitored_metric= "val_macrof1",
-			patience= patience,
+			patience= max(5, epochs // 10) if epochs <= 100 else 10,
 			min_delta= 0.001,
 		)
 
@@ -572,16 +658,9 @@ class TrainingConfig:
 
 	@classmethod
 	def from_args(cls, args: Namespace) -> "TrainingConfig":
-		changes = _overrides(cls, args, "training")
-
-		derived_inputs = {
-			name: changes[name]
-			for name in ("epochs", "patience")
-			if name in changes
-		}
-
+		changes = _overrides(cls, args, "model.training")
 		return replace(
-			cls.from_defaults(**derived_inputs),
+			cls.from_defaults(),
 			**changes,
 		)
 
@@ -669,7 +748,7 @@ class OptimizerConfig:
 	def from_args(cls, args: Namespace) -> "OptimizerConfig":
 		return replace(
 			cls.from_defaults(),
-			**_overrides(cls, args, "optimizer"),
+			**_overrides(cls, args, "model.optimizer"),
 		)
 
 	def __post_init__(self) -> None:
@@ -708,7 +787,7 @@ class SchedulerConfig:
 	name: str
 	""" Selected scheduler for the learning rate. Default is "OneCycleSched". """
 	
-	max_lr: float
+	max_lr: float | None
 	""" Maximum learning rate for the OneCycleLR scheduler. If None, it will be automatically calculated based on the selected learning rate. """
 	
 	start_factor: float
@@ -724,7 +803,7 @@ class SchedulerConfig:
 	def from_defaults(cls, learning_rate: float) -> "SchedulerConfig":
 		return cls(
 			name= "OneCycleSched",
-			max_lr= (learning_rate * 3),
+			max_lr= learning_rate * 3,
 			start_factor= 0.1,
 			step_size= 5,
 			gamma= 0.1,
@@ -733,10 +812,13 @@ class SchedulerConfig:
 		# end
 
 	@classmethod
-	def from_args(cls, args: Namespace, learning_rate: float) -> "SchedulerConfig":
+	def from_args(cls, args: Namespace) -> "SchedulerConfig":
+		# Per evitare un override silenzioso del 'max_lr', si utilizza from_defaults().
+		lr = OptimizerConfig.from_defaults().learning_rate
+
 		return replace(
-			cls.from_defaults(learning_rate),
-			**_overrides(cls, args, "scheduler"),
+			cls.from_defaults(lr),
+			**_overrides(cls, args, "model.scheduler"),
 		)
 
 		# end
@@ -797,7 +879,7 @@ class LossConfig:
 	def from_args(cls, args: Namespace) -> "LossConfig":
 		return replace(
 			cls.from_defaults(),
-			**_overrides(cls, args, "loss"),
+			**_overrides(cls, args, "model.loss"),
 		)
 
 	def __post_init__(self) -> None:
@@ -914,26 +996,268 @@ class QuantumConfig:
 		# end
 
 @dataclass(frozen=True)
-class ModelConfig:
-	name: str
-	""" Selected model. Default is 'baseline'. """
+class JointTrainingConfig:
+	"""Parametri comuni del ciclo congiunto e ottimizzazione della testa di fusione."""
 
-	is_legacy: bool
-	""" Whether to enable legacy mode for backward compatibility. """
+	training: TrainingConfig
+	optimizer: OptimizerConfig
+	scheduler: SchedulerConfig
+	loss: LossConfig
+
+	@classmethod
+	def from_defaults(cls) -> "JointTrainingConfig":
+		optimizer = OptimizerConfig.from_defaults()
+
+		return cls(
+			training=TrainingConfig.from_defaults(),
+			optimizer=optimizer,
+			scheduler=SchedulerConfig.from_defaults(optimizer.learning_rate),
+			loss=LossConfig.from_defaults(),
+		)
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "JointTrainingConfig":
+		raise NotImplementedError("La classe JointTrainingConfig non supporta la creazione da argomenti.")
+
+		# end
+
+	def __repr__(self) -> str:
+		return \
+			"[JOINT] \n" \
+			f"{self.training!r} \n" \
+			f"{self.optimizer!r} \n" \
+			f"{self.scheduler!r} \n" \
+			f"{self.loss!r}"
+
+		# end
+
+	# end class
+
+@dataclass(frozen=True)
+class BranchConfig:
+	""" Descrive un singolo componente elaborativo del modello. """
+
+	name: str
+	""" Identificativo univoco del branch all'interno del modello. """
+
+	architecture: str
+	""" Selected model. Default is 'baseline' (chiave del MODEL_REGISTRY). """
 
 	input_kind: str
-	""" Whether to use the FlowPic dataset or the original Mirage dataset. Possible values are `flowpic` or `mirage`: if `flowpic`, generate the FlowPic dataset from raw data using the `traffic_converter` module; if `mirage`, use the original Mirage dataset. """
+	""" Whether to use the histograms dataset or the original Mirage dataset. Possible values are `histograms` or `packets`: if `histograms`, generate the histograms dataset from raw data using the `traffic_converter` module; if `packets`, use the original Mirage dataset. """
 
-	quantum: QuantumConfig
+	preprocessing: PreprocessingConfig
+	training: TrainingConfig
+	optimizer: OptimizerConfig
+	scheduler: SchedulerConfig
+	loss: LossConfig
+
+	quantum: QuantumConfig | None
 	""" A custom object containing the quantum configuration for the model. Whether the model uses a quantum configuration or not is determined by "is_quantum" property. """
+
+	@classmethod
+	def from_defaults(cls) -> "BranchConfig":
+
+		joint_defaults = JointTrainingConfig.from_defaults()
+		arch = "baseline"
+
+		return cls(
+			name ="branch_0",
+			architecture= arch,
+			input_kind= "packets",
+			preprocessing= PreprocessingConfig.from_defaults(),
+			training= joint_defaults.training,
+			optimizer= joint_defaults.optimizer,
+			scheduler= joint_defaults.scheduler,
+			loss= joint_defaults.loss,
+			quantum= (
+				QuantumConfig.from_defaults()
+				if MODEL_REGISTRY[arch].is_quantum
+				else None
+			),
+		)
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "BranchConfig":
+
+		#	-------------------------------------------------------------	#
+		#	Costruzione delle istanze delle dataclass.
+
+		changes = _overrides(cls, args, "model")
+
+		changes["preprocessing"] = PreprocessingConfig.from_args(args)
+		changes["training"] = TrainingConfig.from_args(args)
+		changes["optimizer"] = OptimizerConfig.from_args(args)
+		changes["scheduler"] = SchedulerConfig.from_args(args)
+		changes["loss"] = LossConfig.from_args(args)
+
+		#	-------------------------------------------------------------	#
+		#	Costruzione dell'istanza QuantumConfig.
+
+		# Lettura dell'architettura selezionata.
+		base = cls.from_defaults()
+		target_arch = changes.get("architecture", base.architecture)
+
+		is_quantum = \
+			isinstance(target_arch, str) \
+			and target_arch in MODEL_REGISTRY \
+			and MODEL_REGISTRY[target_arch].is_quantum
+
+		changes["quantum"] = \
+			QuantumConfig.from_args(args) \
+			if is_quantum \
+			else None
+
+		#	-------------------------------------------------------------	#
+
+		return replace(base, **changes)
+
+		# end
+
+	@property
+	def is_quantum(self) -> bool:
+		return MODEL_REGISTRY[self.architecture].is_quantum
+
+		# end
+
+	def __post_init__(self) -> None:
+		if self.input_kind not in ['packets', 'histograms']:
+			raise NotImplementedError(
+				f"Tipo di input '{self.input_kind}' non supportato. "
+				"Opzioni disponibili: ['packets', 'histograms']."
+			)
+
+		if not isinstance(self.name, str) or not self.name.strip():
+			raise ValueError("Il campo 'name' del branch deve essere una stringa non vuota.")
+
+		if not isinstance(self.architecture, str) or self.architecture not in MODEL_REGISTRY:
+			raise NotImplementedError(
+				f"Architettura '{self.architecture}' non supportata. "
+				f"Architetture disponibili: {sorted(MODEL_REGISTRY)}"
+			)
+
+		model_class = MODEL_REGISTRY[self.architecture]
+
+		if self.input_kind not in model_class.supported_inputs:
+			raise ValueError(
+				f"Tipo di input '{self.input_kind}' incompatibile con '{self.architecture}'. "
+				f"Opzioni disponibili: {sorted(model_class.supported_inputs)}"
+			)
+
+		if self.is_quantum:
+			if not isinstance(self.quantum, QuantumConfig):
+				raise ValueError("È richiesto un oggetto QuantumConfig per i modelli quantistici.")
+
+			if getattr(model_class, "embedding", None) == "amplitude" and self.quantum.diff_method != "backprop":
+				raise NotImplementedError(
+					f"Il modello '{self.architecture}' usa AmplitudeEmbedding con un encoder classico addestrabile. \n"
+					"La combinazione con parameter-shift non è supportata. "
+					"Prova a utilizzare diff_method='backprop' con n_shots=None."
+				)
+
+		elif self.quantum is not None:
+				raise ValueError("Oggetto 'QuantumConfig' non ammesso per un branch classico.")
+
+		# end
+
+	def __repr__(self) -> str:
+		quantum_str = f"\n{self.quantum!r}" if self.is_quantum else ""
+
+		return (
+			f"[BRANCH: {self.name}] {self.input_kind} | Architecture: {self.architecture} \n"
+			f"{self.preprocessing!r} \n"
+			f"{self.training!r} \n"
+			f"{self.optimizer!r} \n"
+			f"{self.scheduler!r} \n"
+			f"{self.loss!r}"
+			f"{quantum_str}"
+		)
+
+		# end
+
+	# end class
+
+@dataclass(frozen=True)
+class FusionConfig:
+	""" Descrive il componente del modello dedicato esclusivamente alla combinazione delle feature. """
+
+	strategy: str
+
+	hidden_dim: int | None
+	""" ... Se 'None', classificazione lineare delle feature concatenate; se, ad esempio, è '128' allora si ha Fusione con livello nascosto da 128 neuroni. """
+
+	dropout: float
+
+	normalize_features: bool
+	""" Normalizzazione indipendente delle feature prima della concatenazione. """
+
+	@classmethod
+	def from_defaults(cls) -> "FusionConfig":
+		return cls(
+			strategy= "concat",
+			hidden_dim= None,
+			dropout= 0.0,
+			normalize_features= False,
+		)
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "FusionConfig":
+		raise NotImplementedError("La classe FusionConfig non supporta la creazione da argomenti.")
+
+		# end
+
+	def __post_init__(self) -> None:
+		if self.strategy not in ['concat']:
+			raise NotImplementedError(
+				f"Strategia di fusione '{self.strategy}' non supportata. "
+				"Strategie disponibili: ['concat']"
+			)
+
+		object.__setattr__(self, "hidden_dim", check_positive_int(self.hidden_dim, "hidden_dim", allow_none=True))
+
+		if self.dropout and self.hidden_dim is None:
+			raise ValueError(
+				"Il parametro 'dropout' richiede anche il parametro 'hidden_dim'."
+			)
+
+		if not 0 <= self.dropout < 1:
+			raise ValueError(
+				"Parametro 'dropout' non valido. \n"
+				"Atteso: [0, 1). "
+				f"Ricevuto: {self.dropout}"
+			)
+
+		# end
+
+	# def __repr__(self):
+	# 	pass
+
+	# 	# end
+
+	# end class
+
+@dataclass(frozen=True)
+class ModelConfig:
+	""" Descrive la configurazione del modello completo. La configurazione delle componenti è demandata alle istanze BranchConfig e FusionConfig. """
+
+	branches: tuple[BranchConfig, ...]
+	fusion: FusionConfig | None
+	joint: JointTrainingConfig | None
 
 	@classmethod
 	def from_defaults(cls) -> "ModelConfig":
 		return cls(
-			name= "baseline",
-			is_legacy= False,
-			input_kind= "mirage",
-			quantum= None
+			branches= (
+				BranchConfig.from_defaults(),
+			),
+			fusion= None,
+			joint= None
 		)
 
 		# end
@@ -941,69 +1265,131 @@ class ModelConfig:
 	@classmethod
 	def from_args(cls, args: Namespace) -> "ModelConfig":
 		changes = _overrides(cls, args, "model")
-		changes["quantum"] = QuantumConfig.from_args(args)
-
+		changes["branches"] = (BranchConfig.from_args(args),)
 		return replace(
 			cls.from_defaults(),
-			**changes,
+			**changes
 		)
 
 		# end
 
 	@property
-	def is_quantum(self) -> bool:
-		return MODEL_REGISTRY[self.name].is_quantum
+	def is_multimodal(self) -> bool:
+		return len(self.branches) > 1
+
+		# end
 
 	@property
-	def is_flowpic(self) -> bool:
-		return self.input_kind == "flowpic"
+	def is_unimodal(self) -> bool:
+		return len(self.branches) == 1
+
+		# end
+
+	@property
+	def branch(self) -> BranchConfig:
+		""" Proprietà di convenienza utile per lavorare esplicitamente con il caso unimodale. """
+		if self.is_multimodal:
+			raise AttributeError("Questo attributo è disponibile esclusivamente per i modelli unimodali.")
+
+		return self.branches[0]
+
+		# end
+
+	@property
+	def input_kind(self) -> str:
+		if self.is_multimodal:
+			raise AttributeError(
+				"Errore nella lettura di 'input_kind'. \n"
+				"L'attributo è disponibile esclusivamente per i modelli unimodali."
+			)
+
+		return self.branch.input_kind
+
+		# end
+
+	@property
+	def uses_histograms(self) -> bool:
+		""" Indica se almeno un branch del modello richiede il dataset di istogrammi (tipo FlowPic). """
+		return any(b.input_kind == "histograms" for b in self.branches)
+
+		# end
+
+	@property
+	def uses_packets(self) -> bool:
+		""" Indica se almeno un branch del modello richiede la sequenza di pacchetti (tipo Mirage). """
+		return any(b.input_kind == "packets" for b in self.branches)
+
+		# end
+
+	@property
+	def is_quantum(self) -> bool:
+		""" Indica se almeno un branch del modello utilizza l'elaborazione quantistica. """
+		return any(b.is_quantum for b in self.branches)
+
+		# end
 
 	def __post_init__(self) -> None:
-		if self.name not in MODEL_REGISTRY:
-			raise NotImplementedError(
-				f"Modello '{self.name}' non supportato. "
-				f"Modelli disponibili: {sorted(MODEL_REGISTRY)}"
+		if not isinstance(self.branches, tuple) or not self.branches or not all(isinstance(b, BranchConfig) for b in self.branches):
+			raise ValueError(
+				"Errore nell'istanziazione di ModelConfig: "
+				"è richiesta una tupla non vuota di BranchConfig."
 			)
 
-		if self.input_kind not in ["flowpic", "mirage"]:
-			raise NotImplementedError(
-				f"Tipo di input '{self.input_kind}' non supportato. "
-				"Opzioni disponibili: ['flowpic', 'mirage']."
+		if len({b.name for b in self.branches}) != len(self.branches):
+			raise ValueError(
+				"Errore nell'istanziazione di ModelConfig: \n"
+				"Non sono ammessi branch con lo stesso 'name'."
 			)
 
-		if self.is_legacy and self.name in ["mimetic", "mimetic_payload", "mimetic_header"]:
-			raise ValueError("I modelli MIMETIC non supportano la modalità legacy.")
+		# # Con i soli valori 'packets' e 'histograms', questa restrizione limita ogni modello ad avere massimo due branch.
+		# if len({b.input_kind for b in self.branches}) != len(self.branches):
+		# 	raise ValueError(
+		# 		"Errore nell'istanziazione di ModelConfig: \n"
+		# 		"Non sono ammessi branch con lo stesso input_kind."
+		# 	)
 
-		if self.is_quantum:
-			if self.quantum is None:
-				raise ValueError("È richiesto un oggetto QuantumConfig per i modelli quantistici.")
+		if self.is_unimodal:
+			if self.fusion is not None:
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"FusionConfig non ammessa per modelli unimodali."
+				)
 
-			is_amplitude = getattr(MODEL_REGISTRY[self.name], "embedding", None) == "amplitude"
+			if self.joint is not None:
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"JointTrainingConfig non ammessa per modelli unimodali."
+				)
 
-			if is_amplitude and self.quantum.diff_method != "backprop":
-				raise NotImplementedError(
-					f"Il modello '{self.name}' usa AmplitudeEmbedding con un encoder classico addestrabile. \n"
-					"La combinazione con parameter-shift non è supportata. "
-					"Prova a utilizzare diff_method='backprop' con n_shots=None."
+		else:
+			if not isinstance(self.fusion, FusionConfig):
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"La sezione 'fusion' deve essere un oggetto FusionConfig."
+				)
+
+			if not isinstance(self.joint, JointTrainingConfig):
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"La sezione 'joint' deve essere un oggetto JointTrainingConfig."
 				)
 
 		# end
 
 	def __repr__(self) -> str:
-		legacy_str = "legacy" if self.is_legacy else "current"
-		model_type = "quantum" if self.is_quantum else "classic"
-		q_params = f"\n{self.quantum!r}" if self.is_quantum else ""
+		description = "\n".join(repr(branch) for branch in self.branches)
 
-		return \
-			f"[MODEL] {self.name} ({model_type}) | Input: {self.input_kind} | Mode: {legacy_str}" \
-			f"{q_params}"
+		if self.is_multimodal:
+			description += f"\n[FUSION] {self.fusion!r}\n[JOINT TRAINING]\n{self.joint!r}"
+
+		return description
 
 		# end
 
 	# end class
 
 #	####################################################################	#
-#	Configurazione dei parametri di runtime.
+#	Configurazione dei parametri di runtime
 
 @dataclass(frozen=True)
 class FlagsConfig:
@@ -1060,6 +1446,9 @@ class LaunchConfig:
 	requested_dtype: str
 	""" Precision for classical computation. Can be 'float32' or 'float64'. MPS requires 'float32'. """
 
+	requested_config: str
+	""" ... """
+
 	random_seed: int
 	""" Random seed for reproducibility. """
 	
@@ -1076,6 +1465,7 @@ class LaunchConfig:
 			exec_mode_train= True,
 			requested_device= "auto",
 			requested_dtype= "float32",
+			requested_config= "",
 			random_seed= int(time.time()),
 			flows_to_inspect= None,
 		)
@@ -1181,9 +1571,21 @@ class LaunchConfig:
 		# end
 
 	def __post_init__(self) -> None:
+		if self.requested_config and self.source_session_id is not None:
+			raise ValueError("I parametri 'requested_config' e 'source_session_id' sono mutuamente esclusivi.")
+
+		if not isinstance(self.requested_config, str) or (self.requested_config and not self.requested_config.strip()):
+			raise ValueError(
+				"Errore sul parametro 'requested_config'. \n"
+				"Percorso non valido."
+			)
+
 		if self.source_session_id is not None:
 			if not isinstance(self.source_session_id, str) or not self.source_session_id.strip():
-				raise ValueError("Il 'source_session_id' deve essere una stringa non vuota.")
+				raise ValueError(
+					"Errore sul parametro 'source_session_id'. \n"
+					"Stringa non valida."
+				)
 
 		if not self.exec_mode_train and self.source_session_id is None:
 			raise ValueError("La modalità di sola valutazione richiede una sessione sorgente specificata tramite 'source_session_id'.")
@@ -1200,12 +1602,14 @@ class LaunchConfig:
 
 		mode_str = "Training" if self.exec_mode_train else "Evaluation"
 		session_id_str = f" | Esperimento sorgente: {self.source_session_id}" if self.source_session_id is not None else ""
+		config_str = ' | Config: ' + self.requested_config if self.requested_config else ''
 		flows_str = f"\n[FLOWS TO INSPECT] {', '.join(map(str, self.flows_to_inspect))}" if self.flows_to_inspect is not None else ""
 
 		return \
 			"[LAUNCH] " \
 			f"{mode_str}" \
 			f"{session_id_str}" \
+			f"{config_str}" \
 			"\n[DATASET] " \
 			f"{self.dataset}" \
 			"\n[REQUESTED] " \
@@ -1262,7 +1666,7 @@ class EnvironmentConfig:
 		# end
 	
 	@classmethod
-	def from_args(cls) -> "EnvironmentConfig":
+	def from_args(cls, args: Namespace) -> "EnvironmentConfig":
 		raise NotImplementedError("La classe EnvironmentConfig non supporta la creazione da argomenti.")
 
 		# end
@@ -1288,31 +1692,16 @@ class EnvironmentConfig:
 
 @dataclass(frozen=True)
 class SessionConfig:
-	preprocessing: PreprocessingConfig
+
 	traffic: TrafficConfig
 	kfold: CrossValidationConfig
-	training: TrainingConfig
-	optimizer: OptimizerConfig
-	scheduler: SchedulerConfig
-	loss: LossConfig
 	model: ModelConfig
 
 	@classmethod
 	def from_defaults(cls) -> "SessionConfig":
-		optimizer = OptimizerConfig.from_defaults()
-
 		return cls(
-			preprocessing=PreprocessingConfig.from_defaults(),
 			traffic=TrafficConfig.from_defaults(),
 			kfold=CrossValidationConfig.from_defaults(),
-			training=TrainingConfig.from_defaults(),
-			optimizer= optimizer,
-
-			scheduler = SchedulerConfig.from_defaults(
-				learning_rate=optimizer.learning_rate,
-			),
-
-			loss=LossConfig.from_defaults(),
 			model=ModelConfig.from_defaults(),
 		)
 
@@ -1320,77 +1709,430 @@ class SessionConfig:
 
 	@classmethod
 	def from_args(cls, args: Namespace) -> "SessionConfig":
-		source_session_id = getattr(args, "source_session_id", None)
 
 		#	-------------------------------------------------------------	#
-		#	Scenario 1 (caricamento da default)
-		#	Scenario 2 (caricamento da argomenti con override)
+		#	Inizializzazione e validazione.
+		
+		source_session_id = getattr(args, "source_session_id", None)
+		requested_config = getattr(args, "requested_config", None)
 
-		if source_session_id is None:
-			optimizer = OptimizerConfig.from_args(args)
+		if requested_config and source_session_id is not None:
+			raise ValueError("I parametri 'requested_config' e 'source_session_id' sono mutuamente esclusivi.")
 
-			return cls(
-				preprocessing=PreprocessingConfig.from_args(args),
-				traffic=TrafficConfig.from_args(args),
-				kfold=CrossValidationConfig.from_args(args),
-				training=TrainingConfig.from_args(args),
-				optimizer=optimizer,
-				scheduler=SchedulerConfig.from_args(args, optimizer.learning_rate),
-				loss=LossConfig.from_args(args),
-				model=ModelConfig.from_args(args),
+		if source_session_id is not None:
+			if not isinstance(source_session_id, str) or not source_session_id.strip():
+				raise ValueError(
+					"Errore sul parametro 'source_session_id'. \n"
+					"Stringa non valida."
+				)
+
+		if requested_config is not None:
+			if not isinstance(requested_config, str) or not requested_config.strip():
+				raise ValueError(
+					"Errore sul parametro 'requested_config'. \n"
+					"Percorso non valido."
+				)
+
+		#	-------------------------------------------------------------	#
+		#	Costruzione dell'istanza.
+
+		# Scenario 1 (caricamento da default)
+		if source_session_id is None and not requested_config:
+			base_config = cls.from_defaults()
+
+		# Scenario 3 (caricamento da sessione esistente)
+		if source_session_id is not None:
+			base_config = cls.from_json(find_session_config(source_session_id), partial=False)
+
+		# Scenario 4 (caricamento da configurazione JSON parziale)
+		elif requested_config:
+			base_config = cls.from_json(requested_config, partial=True)
+
+		cli_multimodal_check = (
+			base_config.model.is_multimodal
+			and any(key.startswith("model.") for key in vars(args))
+		)
+
+		if cli_multimodal_check:
+			raise ValueError(
+				"Errore nell'istanziazione di SessionConfig: \n"
+				"Gli override CLI del modello sono ammessi solo per modelli unimodali. "
+				"Configura il modello multimodale da un esperimento JSON o una sessione esistente."
 			)
 
 		#	-------------------------------------------------------------	#
-		#	Scenario 3 (caricamento da sessione esistente)
+		#	Scenario 2 (caricamento da argomenti con override)
 
-		elif source_session_id is not None:
-			base = cls.from_json(find_session_config(source_session_id))
-			return _apply_cli(base, args)
+		updated_traffic = _apply_cli(base_config.traffic, args, "traffic")
+		updated_kfold = _apply_cli(base_config.kfold, args, "kfold")
+		updated_model = _apply_cli(base_config.model, args, "model")
+
+		if updated_model.is_unimodal:
+			# Questa chiamata inoltra già automaticamente tutti i parametri di configurazione presenti in BranchConfig. L'inizializzazione di QuantumConfig è demandata a _apply_cli(), prima della validazione dell'architettura finale.
+			branch = _apply_cli(updated_model.branch, args, "model")
+			updated_model = replace(updated_model, branches=(branch,))
+
+		#	-------------------------------------------------------------	#
+
+		return replace(
+			base_config,
+			traffic=updated_traffic,
+			kfold=updated_kfold,
+			model=updated_model,
+		)
 
 		# end
 
 	@classmethod
-	def from_json(cls, session_path) -> "SessionConfig":
+	def from_json(cls, session_path, partial = False) -> "SessionConfig":
+
+		#	-------------------------------------------------------------	#
+		#	Inizializzazione e validazione.
+
+		session_path = Path(session_path)
+		if not session_path.is_file():
+			raise FileNotFoundError(f"File di configurazione non trovato: {session_path}")
+
+		#	------------------------------------------------------------	#
+		#	Costruzione dell'istanza.
+
+		def _build_joint(joint_dict: dict) -> JointTrainingConfig:
+
+			if not isinstance(joint_dict, dict):
+				raise ValueError("La sezione 'joint' deve essere rappresentata da un oggetto JSON.")
+
+			#	--------------------------------------------------------	#
+			#	Costruzione di JointTrainingConfig da sessione esistente.
+
+			if not partial:
+				required_sections = {"training", "optimizer", "scheduler", "loss"}
+				missing_sections = required_sections - joint_dict.keys()
+				if missing_sections:
+					raise ValueError(
+						"Chiavi mancanti nella sezione 'joint': "
+						f"{sorted(missing_sections)}"
+					)
+
+				return JointTrainingConfig(
+					training= TrainingConfig(**joint_dict["training"]),
+					optimizer= OptimizerConfig(**joint_dict["optimizer"]),
+					scheduler= SchedulerConfig(**joint_dict["scheduler"]),
+					loss= LossConfig(**joint_dict["loss"]),
+				)
+
+			#	--------------------------------------------------------	#
+			#	Costruzione di JointTrainingConfig da configurazione parziale.
+
+			# Recupera la configurazione base predefinita per JointTrainingConfig
+			joint_defaults = JointTrainingConfig.from_defaults()
+
+			# Recupera e convalida i dizionari JSON provenienti dalla configurazione in input.
+			training_dict = joint_dict.get("training", {})
+			optimizer_dict = joint_dict.get("optimizer", {})
+			scheduler_dict = joint_dict.get("scheduler", {})
+			loss_dict = joint_dict.get("loss", {})
+
+			if not all(isinstance(d, dict) for d in (training_dict, optimizer_dict, scheduler_dict, loss_dict)):
+				raise ValueError("Le sotto-sezioni di 'joint' devono essere oggetti JSON.")
+
+			# Aggiorna i dizionari con gli eventuali override specificati.
+			training = replace(
+				TrainingConfig.from_defaults(
+					epochs=training_dict.get("epochs", joint_defaults.training.epochs),
+				),
+				**training_dict
+			)
+			optimizer = replace(joint_defaults.optimizer, **optimizer_dict)
+			scheduler = replace(
+				SchedulerConfig.from_defaults(optimizer.learning_rate),
+				**scheduler_dict
+			)
+			loss = replace(joint_defaults.loss, **loss_dict)
+
+			# Ritorna l'istanza finale.
+			return JointTrainingConfig(
+				training= training,
+				optimizer= optimizer,
+				scheduler= scheduler,
+				loss= loss,
+			)
+
+			# end _build_joint
+
+		def _build_branch(branch_dict: dict) -> BranchConfig:
+
+			if not isinstance(branch_dict, dict):
+				raise ValueError("La sezione 'branches' deve contenere oggetti JSON.")
+
+			required_sections = {
+				"name", "architecture", "input_kind",
+				"preprocessing", "training", "optimizer", "scheduler", "loss",
+			}
+
+			#	--------------------------------------------------------	#
+			#	Costruzione di BranchConfig da sessione esistente.
+
+			if not partial:
+				missing_sections = required_sections - branch_dict.keys()
+				if missing_sections:
+					raise ValueError(
+						"Chiavi mancanti nella configurazione del branch: "
+						f"{sorted(missing_sections)}"
+					)
+
+				quantum_dict = branch_dict.get("quantum")
+				if quantum_dict is not None and not isinstance(quantum_dict, dict):
+					raise ValueError("La sezione 'quantum' deve essere un oggetto JSON o null.")
+
+				return BranchConfig(
+					name= branch_dict["name"],
+					architecture= branch_dict["architecture"],
+					input_kind= branch_dict["input_kind"],
+					preprocessing= PreprocessingConfig(**branch_dict["preprocessing"]),
+					training= TrainingConfig(**branch_dict["training"]),
+					optimizer= OptimizerConfig(**branch_dict["optimizer"]),
+					scheduler= SchedulerConfig(**branch_dict["scheduler"]),
+					loss= LossConfig(**branch_dict["loss"]),
+					quantum= QuantumConfig(**quantum_dict) if quantum_dict is not None else None,
+				)
+
+			#	--------------------------------------------------------	#
+			#	Costruzione di BranchConfig da configurazione parziale.
+
+			# Verifica l'assenza di chiavi non riconosciute nel dizionario del branch.
+			required_sections.add("quantum")
+			unknown_sections = branch_dict.keys() - required_sections
+			if unknown_sections:
+				raise ValueError(
+					"Sezioni sconosciute nella configurazione del branch: "
+					f"{sorted(unknown_sections)}"
+				)
+
+			# Recupera la configurazione base predefinita per BranchConfig.
+			branch_defaults = BranchConfig.from_defaults()
+
+			# Estrae e convalida le sotto-sezioni dal dizionario.
+			preprocessing_dict = branch_dict.get("preprocessing", {})
+			training_dict = branch_dict.get("training", {})
+			optimizer_dict = branch_dict.get("optimizer", {})
+			scheduler_dict = branch_dict.get("scheduler", {})
+			loss_dict = branch_dict.get("loss", {})
+
+			if not all(isinstance(d, dict) for d in (preprocessing_dict, training_dict, optimizer_dict, scheduler_dict, loss_dict)):
+				raise ValueError("Le sotto-sezioni del branch devono essere oggetti JSON.")
+
+			# Costruisce le singole sotto-configurazioni combinando i default con gli override.
+			preprocessing = replace(branch_defaults.preprocessing, **preprocessing_dict)
+			training = replace(
+				TrainingConfig.from_defaults(
+					epochs=training_dict.get("epochs", branch_defaults.training.epochs),
+				),
+				**training_dict
+			)
+			optimizer = replace(branch_defaults.optimizer, **optimizer_dict)
+			scheduler = replace(
+				SchedulerConfig.from_defaults(optimizer.learning_rate),
+				**scheduler_dict
+			)
+			loss = replace(branch_defaults.loss, **loss_dict)
+
+			# Risolve l'architettura per determinare se istanziare o escludere QuantumConfig.
+			quantum_dict = branch_dict.get("quantum")
+			architecture = branch_dict.get("architecture", branch_defaults.architecture)
+			is_quantum = (
+				isinstance(architecture, str)
+				and architecture in MODEL_REGISTRY
+				and MODEL_REGISTRY[architecture].is_quantum
+			)
+
+			if not is_quantum:
+				if quantum_dict is not None:
+					raise ValueError("Oggetto 'QuantumConfig' non ammesso per un branch classico.")
+				quantum = None
+
+			else:
+				if quantum_dict is None:
+					quantum = QuantumConfig.from_defaults()
+				elif isinstance(quantum_dict, dict):
+					quantum = replace(QuantumConfig.from_defaults(), **quantum_dict)
+				else:
+					raise ValueError("La sezione 'quantum' deve essere un oggetto JSON o null.")
+
+			# Esclude le sotto-sezioni già costruite per evitare conflitti di argomenti nel replace() successivo.
+			branch_overrides = {
+				k: v
+				for k, v in branch_dict.items()
+				if k not in {"preprocessing", "training", "optimizer", "scheduler", "loss", "quantum"}
+			}
+
+			# Costruisce l'istanza finale combinando i default, le sotto-configurazioni e gli override scalari.
+			return replace(
+				branch_defaults,
+				preprocessing=preprocessing,
+				training=training,
+				optimizer=optimizer,
+				scheduler=scheduler,
+				loss=loss,
+				quantum=quantum,
+				**branch_overrides,
+			)
+
+			# end _build_branch
 
 		def _from_dict(session_dict) -> "SessionConfig":
 
 			if not isinstance(session_dict, dict):
 				raise ValueError("La configurazione deve essere rappresentata da un oggetto JSON.")
 
-			required_sections = {
-				"preprocessing",
-				"traffic", "kfold", "training",
-				"optimizer", "scheduler", "loss", "model",
-			}
+			required_sections = {"traffic", "kfold", "model"}
 
-			missing_sections = required_sections - session_dict.keys()
-			if missing_sections:
-				raise ValueError(
-					"Sezioni mancanti nel file di configurazione: "
-					f"{sorted(missing_sections)}"
-				)
+			if not partial:
+				missing_sections = required_sections - session_dict.keys()
+				if missing_sections:
+					raise ValueError(
+						"Sezioni mancanti nel file di configurazione: "
+						f"{sorted(missing_sections)}"
+					)
+			else:
+				unknown_sections = session_dict.keys() - required_sections
+				if unknown_sections:
+					raise ValueError(
+						"Sezioni sconosciute nel file di configurazione: "
+						f"{sorted(unknown_sections)}"
+					)
 
 			try:
 
-				traffic_dict = dict(session_dict["traffic"])
-				traffic_filters = TrafficFiltersConfig(**traffic_dict["filters"])
-				traffic = TrafficConfig(
-					mtu=traffic_dict["mtu"],
-					bin_size=traffic_dict["bin_size"],
-					filters=traffic_filters,
-				)
+				#	-------------------------------------------------------------	#
+				#	Costruzione dell'oggetto TrafficConfig
 
-				model_dict = dict(session_dict["model"])
-				quantum_dict = model_dict.get("quantum")
-				model_dict["quantum"] = QuantumConfig(**quantum_dict) if quantum_dict is not None else None
+				# Elabora la sezione se la configurazione è completa oppure se è presente nel JSON parziale.
+				if not partial or "traffic" in session_dict:
+					traffic_dict = session_dict["traffic"]
+					if not isinstance(traffic_dict, dict):
+						raise ValueError("La sezione 'traffic' deve essere un oggetto JSON.")
 
-				preprocessing = PreprocessingConfig(**session_dict["preprocessing"])
-				kfold = CrossValidationConfig(**session_dict["kfold"])
-				training = TrainingConfig(**session_dict["training"])
-				optimizer = OptimizerConfig(**session_dict["optimizer"])
-				scheduler = SchedulerConfig(**session_dict["scheduler"])
-				loss = LossConfig(**session_dict["loss"])
-				model = ModelConfig(**model_dict)
+					# Caricamento completo: tutte le chiavi obbligatorie devono essere presenti.
+					if not partial:
+						required_sections = {"mtu", "bin_size", "filters"}
+						missing_sections = required_sections - traffic_dict.keys()
+						if missing_sections:
+							raise ValueError(
+								"Chiavi mancanti nella sezione 'traffic': "
+								f"{sorted(missing_sections)}"
+							)
+
+						traffic_filters = TrafficFiltersConfig(**traffic_dict["filters"])
+						traffic = TrafficConfig(
+							mtu=traffic_dict["mtu"],
+							bin_size=traffic_dict["bin_size"],
+							filters=traffic_filters,
+						)
+
+					# Caricamento parziale: integra i valori mancanti partendo dai default.
+					else:
+
+						# Recupera la configurazione base predefinita per TrafficConfig e TrafficFiltersConfig.
+						traffic_defaults = TrafficConfig.from_defaults()
+
+						# Estrae e convalida i valori dei filtri dal dizionario.
+						filters_dict = traffic_dict.get("filters", {})
+						if not isinstance(filters_dict, dict):
+							raise ValueError("La sezione 'traffic.filters' deve essere un oggetto JSON.")
+
+						# Aggiorna i filtri di traffico con gli eventuali override specificati.
+						traffic_filters = replace(traffic_defaults.filters, **filters_dict)
+
+						# Esclude 'filters' dal dizionario per evitare conflitti di argomenti nel replace() successivo.
+						traffic_overrides = {k: v for k, v in traffic_dict.items() if k != "filters"}
+
+						# Costruisce l'istanza finale combinando i default con gli override.
+						traffic = replace(traffic_defaults, filters=traffic_filters, **traffic_overrides)
+
+				else:
+					traffic = TrafficConfig.from_defaults()
+
+				#	-------------------------------------------------------------	#
+				#	Costruzione dell'oggetto CrossValidationConfig
+
+				if not partial or "kfold" in session_dict:
+					kfold_dict = session_dict["kfold"]
+					if not isinstance(kfold_dict, dict):
+						raise ValueError("La sezione 'kfold' deve essere un oggetto JSON.")
+
+					if not partial:
+						kfold = CrossValidationConfig(**kfold_dict)
+					else:
+						kfold = replace(CrossValidationConfig.from_defaults(), **kfold_dict)
+
+				else:
+					kfold = CrossValidationConfig.from_defaults()
+
+				#	-------------------------------------------------------------	#
+				#	Costruzione dell'oggetto ModelConfig.
+
+				if not partial or "model" in session_dict:
+					model_dict = session_dict["model"]
+					if not isinstance(model_dict, dict):
+						raise ValueError("La sezione 'model' deve essere un oggetto JSON.")
+
+					unknown_model_sections = model_dict.keys() - {"branches", "fusion", "joint"}
+					if unknown_model_sections:
+						raise ValueError(
+							"Errore nell'istanziazione di SessionConfig: \n"
+							f"Sezioni sconosciute in 'model': {sorted(unknown_model_sections)}"
+						)
+
+					branches_list = model_dict.get("branches")
+					if not isinstance(branches_list, list) or not branches_list:
+						raise ValueError("La sezione 'model.branches' deve essere una lista JSON non vuota.")
+
+					branches = tuple(_build_branch(b) for b in branches_list)
+					is_multimodal = len(branches) > 1
+
+					# Non si controlla isinstance(..., dict) perché il valore None è consentito.
+					fusion_dict = model_dict.get("fusion")
+					joint_dict = model_dict.get("joint")
+
+					if not partial:
+						fusion = FusionConfig(**fusion_dict) if fusion_dict is not None else None
+						joint = _build_joint(joint_dict) if joint_dict is not None else None
+					else:
+
+						# Modello multimodale: richiede sia la strategia di fusione sia i parametri di addestramento congiunto.
+						if is_multimodal:
+
+							# Costruzione di FusionConfig: se omessa nel JSON parziale usa i default, altrimenti integra gli override.
+							if fusion_dict is None:
+								fusion = FusionConfig.from_defaults()
+							elif isinstance(fusion_dict, dict):
+								fusion = replace(FusionConfig.from_defaults(), **fusion_dict)
+							else:
+								raise ValueError("La sezione 'model.fusion' deve essere un oggetto JSON o null.")
+
+							# Costruzione di JointTrainingConfig: se omessa nel JSON parziale usa i default, altrimenti delega a _build_joint().
+							if joint_dict is None:
+								joint = JointTrainingConfig.from_defaults()
+							else:
+								joint = _build_joint(joint_dict)
+
+						else:
+							if fusion_dict is not None:
+								raise ValueError("FusionConfig non ammessa per modelli unimodali.")
+							if joint_dict is not None:
+								raise ValueError("JointTrainingConfig non ammessa per modelli unimodali.")
+
+							fusion = None
+							joint = None
+
+					model = ModelConfig(
+						branches=branches,
+						fusion=fusion,
+						joint=joint,
+					)
+
+				else:
+					model = ModelConfig.from_defaults()
 
 			except KeyError as e:
 				raise ValueError(f"Chiave mancante nel file di configurazione: {e}") from e
@@ -1398,22 +2140,12 @@ class SessionConfig:
 				raise ValueError(f"Struttura del file di configurazione non valida: {e}") from e
 
 			return cls(
-				preprocessing=preprocessing,
 				traffic=traffic,
 				kfold=kfold,
-				training=training,
-				optimizer=optimizer,
-				scheduler=scheduler,
-				loss=loss,
 				model=model,
 			)
 
-			# end
-
-		session_path = Path(session_path)
-
-		if not session_path.is_file():
-			raise FileNotFoundError(f"File di configurazione non trovato: {session_path}")
+			# end _from_dict
 
 		try:
 			with open(session_path, "r", encoding="utf-8") as f:
@@ -1428,13 +2160,31 @@ class SessionConfig:
 
 		# end
 
+	@property
+	def training(self) -> TrainingConfig:
+		""" Semplifica l'accesso alla configurazione dei parametri di addestramento. """
+		if self.model.is_unimodal:
+			return self.model.branch.training
+
+		return self.model.joint.training
+
+		# end
+
+	@property
+	def loss(self) -> LossConfig:
+		""" Semplifica l'accesso alla configurazione dei parametri della funzione di loss. """
+		if self.model.is_unimodal:
+			return self.model.branch.loss
+
+		return self.model.joint.loss
+
+		# end
+
 	def __repr__(self) -> str:
 		return \
 			"[SESSION INFORMATION]\n" \
-			f"{self.preprocessing!r}\n" \
-			f"{self.kfold!r}\n" \
-			f"{self.training!r}\n" \
-			f"{self.optimizer!r} | {self.scheduler!r} | {self.loss!r}\n" \
+			f"{self.traffic!r} \n" \
+			f"{self.kfold!r} \n" \
 			f"{self.model!r}"
 
 		# end
@@ -1466,45 +2216,49 @@ class RuntimeConfig:
 
 	@classmethod
 	def from_args(cls, args: Namespace) -> "RuntimeConfig":
-
-		runtime_types = get_type_hints(cls)
-		source_session_id = getattr(args, "source_session_id", None)
 		
 		#	-------------------------------------------------------------	#
-		#	Scenario 1 (caricamento da default)
-		#	Scenario 3 (caricamento da sessione esistente)
+		#	Inizializzazione e validazione.
+		
+		source_session_id = getattr(args, "source_session_id", None)
+		if source_session_id is not None:
+			if not isinstance(source_session_id, str) or not source_session_id.strip():
+				raise ValueError(
+					"Errore sul parametro 'source_session_id'. \n"
+					"Stringa non valida."
+				)
+		
+		#	-------------------------------------------------------------	#
+		#	Caricamento e ritorno della configurazione.
 
 		if source_session_id is None:
+			# Scenario 1 (caricamento da default)
 			base_config = cls.from_defaults()
-		elif source_session_id is not None:
+
+		else:
+			# Scenario 3 (caricamento da sessione esistente)
 			base_config = cls.from_json(find_session_config(source_session_id))
 		
-		#	-------------------------------------------------------------	#
-		#	Scenario 2 (caricamento da argomenti con override)
-		
-		changes = {}
-		derived_inputs = {
-			field.name: runtime_types[field.name]
-			for field in fields(cls)
-
-			# La sezione 'environment' viene automaticamente esclusa dalle sezioni aggiornabili tramite override.
-			if field.init
-		}
-
-		for section_name, section_class in derived_inputs.items():
-			section_overrides = _overrides(section_class, args)
-			if section_overrides:
-				changes[section_name] = replace(
-					getattr(base_config, section_name),
-					**section_overrides,
-				)
-
-		return replace(base_config, **changes)
+		# Scenario 2 (applicazione degli override)
+		return _apply_cli(base_config, args)
 
 		# end
 
 	@classmethod
-	def from_json(cls, runtime_path) -> "RuntimeConfig":
+	def from_json(cls, runtime_path, partial = False) -> "RuntimeConfig":
+
+		#	-------------------------------------------------------------	#
+		#	Inizializzazione e validazione.
+
+		runtime_path = Path(runtime_path)
+		if not runtime_path.is_file():
+			raise FileNotFoundError(f"File di configurazione non trovato: {runtime_path}")
+
+		if partial:
+			raise NotImplementedError("La classe RuntimeConfig non supporta il caricamento da configurazione parziale.") 
+
+		#	-------------------------------------------------------------	#
+		#	Costruzione dell'istanza.
 
 		def _from_dict(runtime_dict) -> "RuntimeConfig":
 
@@ -1539,12 +2293,7 @@ class RuntimeConfig:
 				launch=launch,
 			)
 
-			# end
-
-		runtime_path = Path(runtime_path)
-
-		if not runtime_path.is_file():
-			raise FileNotFoundError(f"File di configurazione non trovato: {runtime_path}")
+			# end _from_dict
 
 		try:
 			with open(runtime_path, "r", encoding="utf-8") as f:
@@ -1621,11 +2370,49 @@ class ExecutionConfig:
 	""" Data type used for quantum computation. """
 
 	@classmethod
-	def from_args(cls, session_id, device, dtype) -> "ExecutionConfig":
+	def from_defaults(cls) -> "ExecutionConfig":
+		raise NotImplementedError("La classe ExecutionConfig non supporta la creazione da valori di default.")
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "ExecutionConfig":
+
+		#	------------------------------------------------------------	#
+		#	Inizializzazione e validazione.
+
+		def check_argument(name, value):
+			""" Verifica la validità dell'argomento sollevando ValueError se l'argomento non è valido. """
+
+			if value is None:
+				raise ValueError(
+					"Errore nell'istanziazione di ExecutionConfig: \n"
+					f"Parametro '{name}' mancante."
+				)
+			else:
+				if not isinstance(value, str) or not value.strip():
+					raise ValueError(
+						"Errore nell'istanziazione di ExecutionConfig: \n"
+						f"Parametro '{name}' non valido."
+					)
+
+			# end
+
+		session_id = getattr(args, "session_id", None)
+		check_argument("session_id", session_id)
+
+		device = getattr(args, "device", None)
+		check_argument("device", device)
 
 		dev_str = str(device)
 		if device.type == "cuda":
 			dev_str += f" ({torch.cuda.get_device_name(device)})"
+
+		dtype = getattr(args, "dtype", None)
+		check_argument("dtype", dtype)
+
+		#	------------------------------------------------------------	#
+		#	Ritorno dell'istanza.
 
 		return cls(
 			session_id= str(session_id),
@@ -1638,7 +2425,20 @@ class ExecutionConfig:
 		# end
 
 	@classmethod
-	def from_json(cls, execution_path) -> "ExecutionConfig":
+	def from_json(cls, execution_path, partial = False) -> "ExecutionConfig":
+
+		#	-------------------------------------------------------------	#
+		#	Inizializzazione e validazione.
+
+		execution_path = Path(execution_path)
+		if not execution_path.is_file():
+			raise FileNotFoundError(f"File di configurazione non trovato: {execution_path}")
+
+		if partial:
+			raise NotImplementedError("La classe ExecutionConfig non supporta il caricamento da configurazione parziale.") 
+
+		#	-------------------------------------------------------------	#
+		#	Costruzione dell'istanza.
 
 		def _from_dict(execution_dict) -> "ExecutionConfig":
 
@@ -1669,12 +2469,7 @@ class ExecutionConfig:
 				quantum_dtype="torch.float64",
 			)
 
-			# end
-
-		execution_path = Path(execution_path)
-
-		if not execution_path.is_file():
-			raise FileNotFoundError(f"File di configurazione non trovato: {execution_path}")
+			# end _from_dict
 
 		try:
 			with execution_path.open("r", encoding="utf-8") as stream:

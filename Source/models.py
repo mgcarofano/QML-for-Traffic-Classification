@@ -20,7 +20,7 @@ import pennylane as qml
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
-	from Source.configuration import SessionConfig, RuntimeConfig
+	from Source.configuration import SessionConfig
 
 #	####################################################################	#
 #	Funzioni di compatibilità con checkpoint legacy
@@ -361,55 +361,6 @@ def mask_rows(x, lengths):
 
 	# end
 
-def get_input_dimensions(input_shape: tuple, uses_payload: bool) -> tuple:
-	"""Calcola le dimensioni di input per il modello. Gestisce anche i modelli MIMETIC, che richiedono input separati per payload e header.
-
-	Args:
-		input_shape (_type_): La shape del tensore di input, che può essere (T, F) per header o (T, F, L) per payload.
-		uses_payload (_type_): Indica se il modello richiede l'input del payload (True) o solo dell'header (False).
-
-	Raises:
-		ValueError: Se la shape dell'input non corrisponde a quella prevista per il tipo di modello (payload o header).
-		ValueError: Se la lunghezza del payload non è positiva, quando il modello richiede l'input del payload.
-
-	Returns:
-		tuple: Le dimensioni di input per il modello.
-	"""
-
-	if uses_payload:
-		if len(input_shape) != 3:
-			raise ValueError(
-				"Errore nel caricamento del PAYLOAD in input: \n"
-				f"Input_shape attesa (T, F, L) per PAYLOAD. \n"
-				f"Ricevuto: {input_shape}."
-			)
-	else:
-		if len(input_shape) != 2:
-			raise ValueError(
-				"Errore nel caricamento dell'HEADER in input: \n"
-				f"Input_shape attesa (T, F) per HEADER. \n"
-				f"Ricevuto: {input_shape}."
-			)
-
-		# end if
-
-	height, width = input_shape[:2]
-
-	if uses_payload:
-		num_bytes = input_shape[2]
-
-		if num_bytes < 1:
-			raise ValueError(
-				"Errore nel caricamento del PAYLOAD in input: \n"
-				"La lunghezza del PAYLOAD deve essere positiva."
-			)
-
-		# end if
-
-	return height, width, num_bytes if uses_payload else None
-
-	# end
-
 #	####################################################################	#
 #	Definizione delle classi base per i modelli
 
@@ -419,18 +370,19 @@ class _BaseModel(nn.Module):
 	is_legacy : bool = False
 	is_quantum : bool = False
 	apply_length_mask : bool = True
-	supported_inputs = frozenset({"mirage", "flowpic"})
+	supported_inputs = frozenset({"packets", "histograms"})
 	supported_encoders = frozenset({"dense", "cnn1d", "cnn2d_lstm", "resnet", "room_shambles"})
 
 	def __init__(self, input_height, input_width, input_kind, num_classes, encoder_type):
 
 		super().__init__()
 
-		if input_kind not in self.supported_inputs:
-			raise ValueError(
-				f"Il modello {type(self).__name__} non supporta '{input_kind}'. \n"
-				f"Input disponibili: {sorted(self.supported_inputs)}"
-			)
+		# Controllo già eseguito in configuration.py
+		# if input_kind not in self.supported_inputs:
+		# 	raise ValueError(
+		# 		f"Il modello {type(self).__name__} non supporta '{input_kind}'. \n"
+		# 		f"Input disponibili: {sorted(self.supported_inputs)}"
+		# 	)
 
 		if encoder_type not in self.supported_encoders:
 			raise ValueError(
@@ -468,7 +420,7 @@ class _BaseModel(nn.Module):
 
 		expected = \
 			(self.input_height, self.input_width) \
-			if self.input_kind == "mirage" \
+			if self.input_kind == "packets" \
 			else (1, self.input_height, self.input_width)
 
 		# CHECK 1: verifica tipo e forma del dataset in input.
@@ -487,11 +439,11 @@ class _BaseModel(nn.Module):
 			)
 
 		# Per dataset di tipo FlowPic, non è necessario applicare padding o mascheramento in quanto ogni istogramma contiene sia i pacchetti reali che quelli di padding.
-		if self.input_kind == "flowpic":
+		if self.input_kind == "histograms":
 			return x, None
 
 		# Invece per dataset di tipo Mirage, si applica padding e mascheramento per gestire le lunghezze variabili dei flussi e migliorare l'efficienza e l'accuratezza del modello.
-		elif self.input_kind == "mirage":
+		elif self.input_kind == "packets":
 
 			# CHECK 3: verifica che il vettore delle lunghezze sia valido.
 			if lengths is None:
@@ -571,23 +523,6 @@ class _SafeBatchNorm1d(nn.BatchNorm1d):
 
 	# end class
 
-# class _SafeBatchNorm2d(nn.BatchNorm2d):
-
-# 	def forward(self, x):
-
-# 		if self.training and x.numel() // x.shape[1] == 1:
-# 			return nn.functional.batch_norm(
-# 				x, self.running_mean, self.running_var,
-# 				self.weight, self.bias, training=False,
-# 				momentum=0.0, eps=self.eps
-# 			)
-
-# 		return super().forward(x)
-
-# 		# end
-
-# 	# end class
-
 #	####################################################################	#
 #	Definizione degli estrattori di feature
 
@@ -632,7 +567,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	############################################################	#
 		#	Convoluzione 2D simmetrica + MaxPool + LSTM + media/max pooling.
 
-		if self.encoder_type == "cnn2d_lstm" and input_kind == "flowpic":
+		if self.encoder_type == "cnn2d_lstm" and input_kind == "histograms":
 
 			# Riduce l'asse delle dimensioni pacchetto (es. da 150 a 8 bin macroscopici)
 			pool_size = 8
@@ -652,7 +587,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		#	############################################################	#
 		#	Convoluzione 2D + LSTM + selezione ultimo pacchetto.
 
-		elif self.encoder_type == "cnn2d_lstm" and input_kind == "mirage":
+		elif self.encoder_type == "cnn2d_lstm" and input_kind == "packets":
 
 			lstm_size = 64 * input_width
 
@@ -697,7 +632,7 @@ class _CNNLSTMFeatureExtractor(nn.Module):
 		# Trasformazione dell'input in base al tipo di input e al numero di dimensioni (1D o 2D).
 		if self.encoder_type == "cnn1d":
 			out = input[:, 0].transpose(1, 2)
-		elif self.input_kind == "flowpic":
+		elif self.input_kind == "histograms":
 			out = input.transpose(-1, -2).contiguous()
 		else:
 			out = input
@@ -1087,7 +1022,7 @@ class AngleActivation(nn.Module):
 class TrafficCNN(_FeatureClassifier):
 	"""Baseline CNN1D. Supporta solo dataset di tipo Mirage."""
 
-	supported_inputs = frozenset({"mirage"})
+	supported_inputs = frozenset({"packets"})
 
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
@@ -1168,7 +1103,7 @@ class _QuantumModel(_FeatureClassifier):
 		super().__init__(input_height, input_width, input_kind, num_classes, self.encoder_type)
 
 		if self.encoder_type == "dense":
-			pool_size = getattr(self, "flowpic_pool_size", None) if self.input_kind == "flowpic" else None
+			pool_size = getattr(self, "flowpic_pool_size", None) if self.input_kind == "histograms" else None
 			self.feature_extractor = _DenseFeatureExtractor(pool_size=pool_size)
 
 			feature_dim = \
@@ -1258,11 +1193,6 @@ class AngeCNNLSTMModel(_QuantumModel):
 #	####################################################################	#
 #	Selezione dinamica del modello
 
-from Source.extra_models.mimetic_models import \
-	MIMETICPayloadModel, \
-	MIMETICHeaderModel, \
-	MIMETICModel
-
 MODEL_REGISTRY = {
 	"traffic": TrafficCNN,
 	"baseline": CNNLSTMModel,
@@ -1271,9 +1201,6 @@ MODEL_REGISTRY = {
 	"hybrid_ampe_fixed_probs": AmpeCNNLSTMModel,
 	"ange_probs": AngeDenseModel,
 	"hybrid_ange_probs": AngeCNNLSTMModel,
-	"mimetic_payload": MIMETICPayloadModel,
-	"mimetic_header": MIMETICHeaderModel,
-	"mimetic": MIMETICModel,
 }
 
 def select_model(
@@ -1281,7 +1208,6 @@ def select_model(
 		random_seed: int,
 		input_shape: tuple,
 		sc: "SessionConfig",
-		rc: "RuntimeConfig",
 	) -> nn.Module:
 	"""Seleziona e restituisce il modello specificato.
 
@@ -1290,7 +1216,6 @@ def select_model(
 		random_seed (int): Il seme casuale da utilizzare per la riproducibilità.
 		input_shape (tuple): La forma dell'input del modello (height, width).
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
-		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Raises:
 		NotImplementedError: Se il modello specificato non è supportato.
@@ -1306,10 +1231,7 @@ def select_model(
 			f'Modello {sc.model.name} non supportato.\n'
 			f'Modelli disponibili: {", ".join(tuple(MODEL_REGISTRY))}.') from exc
 
-	height, width, num_bytes = get_input_dimensions(
-		input_shape,
-		uses_payload= model_class in (MIMETICModel, MIMETICPayloadModel)
-	)
+	height, width = input_shape
 	
 	params = dict(
 		input_height= height,
@@ -1317,9 +1239,6 @@ def select_model(
 		num_classes= num_classes,
 		input_kind= sc.model.input_kind,
 	)
-
-	if num_bytes is not None:
-		params["num_bytes"] = num_bytes
 
 	if model_class.is_quantum:
 		params.update(
