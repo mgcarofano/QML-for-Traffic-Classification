@@ -1,0 +1,36 @@
+{
+	"kfold": {
+		"test_folds": 5,
+		"train_ratio": 0.8,
+		"val_ratio": 0.2
+	},
+	"model": {
+		"branches": [
+			{
+				"fit": {
+					"training": {
+						"epochs": 100,
+						"batch_size": 50,
+						"early_stopping": true,
+						"monitored_metric": "val_accuracy",
+						"patience": 10,
+						"min_delta": 0
+					},
+					"optimizer": {
+						"name": "Adam",
+						"learning_rate": 0.01,
+						"beta1": 0.9,
+						"beta2": 0.999,
+						"epsilon": 1e-07
+					},
+					"scheduler": {
+						"name": "NoSched"
+					},
+					"loss": {
+						"name": "CrossEntropy"
+					}
+				}
+			}
+		]
+	}
+}

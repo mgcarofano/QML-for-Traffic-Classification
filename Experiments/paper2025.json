@@ -1,0 +1,32 @@
+{
+	"kfold": {
+		"test_folds": 1,
+		"test_ratio": 0.2,
+		"train_ratio": 0.9,
+		"val_ratio": 0.1
+	},
+	"model": {
+		"branches": [
+			{
+				"fit": {
+					"training": {
+						"epochs": 100,
+						"batch_size": 32,
+						"early_stopping": true,
+						"monitored_metric": "val_accuracy"
+					},
+					"optimizer": {
+						"name": "Adam",
+						"learning_rate": 0.01,
+						"beta1": 0.9,
+						"beta2": 0.999,
+						"epsilon": 1e-07
+					},
+					"scheduler": {
+						"name": "NoSched"
+					}
+				}
+			}
+		]
+	}
+}

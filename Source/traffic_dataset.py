@@ -1340,7 +1340,7 @@ def compute_data_loaders(
 		)
 
 		dl = DataLoader(
-			ds, sc.training.batch_size,
+			ds, sc.fit.training.batch_size,
 			num_workers=0,
 			shuffle=shuffle, drop_last=drop_last,
 			pin_memory=pin_memory,

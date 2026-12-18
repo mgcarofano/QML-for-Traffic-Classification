@@ -1,0 +1,30 @@
+{
+	"kfold": {
+		"sub_sample_ratio": 0.01,
+		"test_folds": 1,
+		"test_ratio": 0.2
+	},
+	"model": {
+		"branches": [
+			{
+				"name": "hybrid_test",
+				"architecture": "hybrid_ange_probs",
+				"input_kind": "histograms",
+				"preprocessing": {
+					"strategy": "Log1p"
+				},
+				"fit": {
+					"training": {
+						"epochs": 3,
+						"batch_size": 50,
+						"early_stopping": false,
+						"monitored_metric": "val_loss"
+					},
+					"loss": {
+						"name": "CrossEntropy"
+					}
+				}
+			}
+		]
+	}
+}

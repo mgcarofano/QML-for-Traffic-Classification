@@ -1,45 +1,49 @@
 {
-    "model": {
-        "branches": [
-            {
-                "name": "packet_encoder",
-                "input_kind": "packets",
-                "architecture": "baseline",
-                "preprocessing": {
-                    "strategy": "MinMax",
-                    "apply_length_mask": true
-                },
-                "optimizer": {
-                    "learning_rate": 0.001
-                }
-            },
-            {
-                "name": "histogram_encoder",
-                "input_kind": "histograms",
-                "architecture": "resnet",
-                "preprocessing": {
-                    "strategy": "Log1p",
-                    "apply_length_mask": false
-                },
-                "optimizer": {
-                    "learning_rate": 0.0003
-                }
-            }
-        ],
-        "fusion": {
-            "strategy": "concat",
-            "hidden_dim": 128,
-            "dropout": 0.2
-        },
-        "joint": {
-            "training": {
-                "epochs": 40,
-                "batch_size": 64,
-                "patience": 8
-            },
-            "loss": {
-                "name": "WeightedCrossEntropy"
-            }
-        }
-    }
+	"model": {
+		"branches": [
+			{
+				"name": "packet_encoder",
+				"input_kind": "packets",
+				"architecture": "baseline",
+				"preprocessing": {
+					"strategy": "MinMax",
+					"apply_length_mask": true
+				},
+				"fit": {
+					"optimizer": {
+						"learning_rate": 0.001
+					}
+				}
+			},
+			{
+				"name": "histogram_encoder",
+				"input_kind": "histograms",
+				"architecture": "resnet",
+				"preprocessing": {
+					"strategy": "Log1p",
+					"apply_length_mask": false
+				},
+				"fit": {
+					"optimizer": {
+						"learning_rate": 0.0003
+					}
+				}
+			}
+		],
+		"fusion": {
+			"strategy": "concat",
+			"hidden_dim": 128,
+			"dropout": 0.2,
+			"fit": {
+				"training": {
+					"epochs": 40,
+					"batch_size": 64,
+					"patience": 8
+				},
+				"loss": {
+					"name": "WeightedCrossEntropy"
+				}
+			}
+		}
+	}
 }

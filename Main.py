@@ -497,14 +497,14 @@ def build_scheduler(optimizer, train_loader):
 			optimizer,
 			max_lr=session_config.scheduler.max_lr,
 			steps_per_epoch=len(train_loader),
-			epochs=session_config.training.epochs
+			epochs=session_config.fit.training.epochs
 		)
 
 	elif session_config.scheduler.name == 'LinearSched':
 		lr_sched = torch.optim.lr_scheduler.LinearLR(
 			optimizer,
 			start_factor=session_config.scheduler.start_factor,
-			total_iters=session_config.training.epochs
+			total_iters=session_config.fit.training.epochs
 		)
 
 	elif session_config.scheduler.name == 'StepSched':
@@ -562,17 +562,17 @@ def build_loss_function(
 
 		# end
 
-	if session_config.loss.name == "CrossEntropy":
+	if session_config.fit.loss.name == "CrossEntropy":
 		return nn.CrossEntropyLoss()
 
-	elif session_config.loss.name == "WeightedCrossEntropy":
+	elif session_config.fit.loss.name == "WeightedCrossEntropy":
 		w = compute_class_weights().to(device)
 		return nn.CrossEntropyLoss(weight=w)
 
-	elif session_config.loss.name == "Focal":
-		if session_config.loss.alpha == "class_weights":
+	elif session_config.fit.loss.name == "Focal":
+		if session_config.fit.loss.alpha == "class_weights":
 			alpha_tensor = compute_class_weights()
-		elif session_config.loss.alpha == "uniform":
+		elif session_config.fit.loss.alpha == "uniform":
 			alpha_tensor = torch.ones(
 				num_classes,
 				dtype=dtype,
@@ -585,7 +585,7 @@ def build_loss_function(
 		return torch.hub.load(
 			'adeelh/pytorch-multi-class-focal-loss',
 			model='FocalLoss',
-			alpha=alpha_tensor, gamma=session_config.loss.focal_gamma,
+			alpha=alpha_tensor, gamma=session_config.fit.loss.focal_gamma,
 			reduction='mean',
 			force_reload=False
 		)
@@ -660,8 +660,8 @@ def load_source_history(checkpoint_dir, fold_index):
 	best_score = None
 
 	checkpoint_session = SessionConfig.from_json(checkpoint_dir / "config.json")
-	metric = checkpoint_session.training.monitored_metric
-	delta = checkpoint_session.training.min_delta
+	metric = checkpoint_session.fit.training.monitored_metric
+	delta = checkpoint_session.fit.training.min_delta
 
 	path = checkpoint_dir / f"fold{fold_index}" / "training_history.csv"
 
@@ -945,7 +945,7 @@ def main(terminal_log: TerminalLog):
 
 		# Si recupera la metrica di checkpoint dai parametri di sessione.
 		# Se è disponibile un checkpoint precedente, la metrica verrà aggiornata di conseguenza.
-		checkpoint_metric = session_config.training.monitored_metric
+		checkpoint_metric = session_config.fit.training.monitored_metric
 
 		# Si inizializzano a None per motivi di compatibilità.
 		# Si aggiornano successivamente se la modalità di addestramento è abilitata.
@@ -1160,7 +1160,7 @@ def main(terminal_log: TerminalLog):
 					"non è identificata univocamente nello storico."
 				)
 
-			history_score = float(selected_row.iloc[0][session_config.training.monitored_metric])
+			history_score = float(selected_row.iloc[0][session_config.fit.training.monitored_metric])
 			if not np.isclose(history_score, best_score):
 				raise RuntimeError(
 					f"Il punteggio nello storico ({history_score:.2f}) "
