@@ -8,11 +8,6 @@
 				"preprocessing": {
 					"strategy": "MinMax",
 					"apply_length_mask": true
-				},
-				"fit": {
-					"optimizer": {
-						"learning_rate": 0.001
-					}
 				}
 			},
 			{
@@ -22,28 +17,23 @@
 				"preprocessing": {
 					"strategy": "Log1p",
 					"apply_length_mask": false
-				},
-				"fit": {
-					"optimizer": {
-						"learning_rate": 0.0003
-					}
 				}
 			}
 		],
+		"joint": {
+			"training": {
+				"epochs": 40,
+				"batch_size": 64,
+				"patience": 8
+			},
+			"loss": {
+				"name": "WeightedCrossEntropy"
+			}
+		},
 		"fusion": {
 			"strategy": "concat",
 			"hidden_dim": 128,
-			"dropout": 0.2,
-			"fit": {
-				"training": {
-					"epochs": 40,
-					"batch_size": 64,
-					"patience": 8
-				},
-				"loss": {
-					"name": "WeightedCrossEntropy"
-				}
-			}
+			"dropout": 0.2
 		}
 	}
 }

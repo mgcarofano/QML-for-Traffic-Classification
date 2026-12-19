@@ -13,7 +13,7 @@
 
 import json
 import unittest
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -165,19 +165,16 @@ class ConfigurationTests(unittest.TestCase):
     def test_same_input_distinct_names_and_repr(self):
         sc = self.load(
             [{"name": "first"}, {"name": "second"}, {"name": "third"}],
-            fusion={
-                "hidden_dim": 128,
-                "fit": {
-                    "training": { "batch_size": 64 }
-                }
-            }
+            joint={"training": {"batch_size": 64}},
+            fusion={"hidden_dim": 128}
         )
 
         self.assertEqual([b.name for b in sc.model.branches], ["first", "second", "third"])
         self.assertEqual({b.input_kind for b in sc.model.branches}, {"packets"})
-        self.assertIs(sc.fit, sc.model.fusion.fit)
+        self.assertIs(sc.fit, sc.model.joint)
         self.assertEqual(sc.fit.training.batch_size, 64)
-        self.assertNotEqual(sc.model.branches[0].fit.training.batch_size, 64)
+        self.assertIsNone(sc.model.fusion.fine_tuning)
+        self.assertTrue(all(b.fit is None for b in sc.model.branches))
         self.assertIn("[FUSION]", repr(sc))
 
         # end
@@ -207,6 +204,7 @@ class ConfigurationTests(unittest.TestCase):
         snapshot = asdict(c.SessionConfig.from_defaults())
         snapshot["model"] = dict(
             branches=[b, dict(b, name="second")],
+            joint=asdict(c.FitConfig.from_defaults()),
             fusion=asdict(c.FusionConfig.from_defaults())
         )
         path = self.write(snapshot)
@@ -250,6 +248,113 @@ class ConfigurationTests(unittest.TestCase):
             c.RuntimeConfig.from_json(path)
 
         # end
+
+    def test_unimodal_partial_fit_omitted_or_null(self):
+        sc = self.load([{"name": "single"}])
+        self.assertIsInstance(sc.model.branch.fit, c.FitConfig)
+        self.assertIs(sc.fit, sc.model.branch.fit)
+        self.assertIsNone(sc.model.joint)
+        self.assertIsNone(sc.model.fusion)
+
+        with self.assertRaisesRegex(ValueError, r"\bFitConfig\b"):
+            self.load([{"name": "single", "fit": None}])
+
+        # end
+
+    def test_selective_pretraining_empty_fit_vs_omitted_and_null(self):
+        sc = self.load([
+            {"name": "pretrained", "fit": {}},
+            {"name": "omitted"},
+            {"name": "disabled", "fit": None},
+        ])
+
+        first, second, third = sc.model.branches
+        self.assertEqual(first.fit, c.FitConfig.from_defaults())
+        self.assertIsNone(second.fit)
+        self.assertIsNone(third.fit)
+        self.assertIs(sc.fit, sc.model.joint)
+        self.assertEqual(sc.model.joint, c.FitConfig.from_defaults())
+        self.assertEqual(sc.model.fusion, c.FusionConfig.from_defaults())
+        self.assertIsNone(sc.model.fusion.fine_tuning)
+
+        # end
+
+    def test_joint_plus_fine_tuning_without_pretraining(self):
+        sc = self.load(
+            [{"name": "first"}, {"name": "second"}],
+            joint={"training": {"batch_size": 64}},
+            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
+        )
+
+        self.assertTrue(all(b.fit is None for b in sc.model.branches))
+        self.assertIs(sc.fit, sc.model.joint)
+        self.assertEqual(sc.fit.training.batch_size, 64)
+        self.assertEqual(sc.model.fusion.fine_tuning.training.batch_size, 16)
+
+        # end
+
+    def test_multimodal_rejects_explicit_null_joint_or_fusion(self):
+        branches = [{"name": "first"}, {"name": "second"}]
+        self.assertTrue(self.load(branches).model.is_multimodal)
+
+        for section in ("joint", "fusion"):
+            with self.subTest(section=section):
+                with self.assertRaisesRegex(
+                    ValueError, rf"model\.{section}.*null"
+                ):
+                    self.load(branches, **{section: None})
+
+        # end
+
+    def test_three_stage_snapshot_round_trip(self):
+        original = self.load(
+            [
+                {"name": "first", "fit": {"training": {"batch_size": 24}}},
+                {"name": "second", "fit": {"training": {"batch_size": 32}}},
+            ],
+            joint={"training": {"batch_size": 64}},
+            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
+        )
+
+        path = self.write(asdict(original))
+        restored = c.SessionConfig.from_json(path, partial=False)
+
+        self.assertEqual(restored, original)
+        self.assertEqual(
+            [b.fit.training.batch_size for b in restored.model.branches],
+            [24, 32],
+        )
+        self.assertIs(restored.fit, restored.model.joint)
+        self.assertEqual(restored.fit.training.batch_size, 64)
+        self.assertEqual(restored.model.fusion.fine_tuning.training.batch_size, 16)
+
+        # end
+
+    def test_direct_construction_rejects_invalid_fit_types(self):
+        with self.assertRaisesRegex(ValueError, "fit"):
+            replace(c.BranchConfig.from_defaults(), fit={})
+
+        with self.assertRaisesRegex(ValueError, "fine_tuning"):
+            replace(c.FusionConfig.from_defaults(), fine_tuning={})
+
+        # end
+
+    def test_unimodal_snapshot_round_trip(self):
+        original = self.load([{"name": "single"}])
+        snapshot = asdict(original)
+
+        self.assertIsNone(snapshot["model"]["joint"])
+        self.assertIsNone(snapshot["model"]["fusion"])
+
+        restored = c.SessionConfig.from_json(
+            self.write(snapshot), partial=False
+        )
+        self.assertEqual(restored, original)
+        self.assertIs(restored.fit, restored.model.branch.fit)
+
+        # end
+
+    # end class ConfigurationTests
 
 #   ####################################################################    #
 #   Main

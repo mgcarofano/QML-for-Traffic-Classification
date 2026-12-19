@@ -425,6 +425,22 @@ def _apply_overrides(defaults, overrides: dict, section_name: str):
 	# end
 
 #	####################################################################	#
+#	Altre funzioni di utilità
+
+def _format_block(tag: str, items: list[str]) -> str:
+	"""Formatta una dataclass con un tag e una lista di righe/sotto-blocchi indentati con '|  '."""
+
+	lines = [tag]
+
+	for item in items:
+		for line in item.splitlines():
+			lines.append(f"  |  {line}")
+
+	return "\n".join(lines) + "\n"
+
+	# end
+
+#	####################################################################	#
 #	Configurazione dei parametri di campionamento e splitting
 
 @dataclass(frozen=True)
@@ -463,7 +479,11 @@ class TrafficFiltersConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"min_duration={self.min_duration}, min_packets={self.min_packets}, min_dim={self.min_dim}"
+		return _format_block("[FILTERS]", [
+			f"Min duration: {self.min_duration}",
+			f"Min packets: {self.min_packets}",
+			f"Min dim: {self.min_dim}",
+		])
 
 		# end
 
@@ -513,12 +533,11 @@ class TrafficConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return "[TRAFFIC] " \
-			   f"MTU: {self.mtu}" \
-			   f" | Bin size: {self.bin_size}" \
-			   f" | Filters: {self.filters} \n"
-
-		# end
+		return _format_block("[TRAFFIC]", [
+			f"MTU: {self.mtu}",
+			f"Bin size: {self.bin_size}",
+			repr(self.filters),
+		])
 
 	# end class
 
@@ -591,16 +610,17 @@ class CrossValidationConfig:
 		# end
 
 	def __repr__(self) -> str:
-		if self.test_folds == 1:
-			test_str = f"Test ratio: {self.test_ratio}"
-		else:
-			test_str = f"Test folds: {self.test_folds}"
+		test_str = \
+			f"Test ratio: {self.test_ratio}" \
+			if self.test_folds == 1 \
+			else f"Test folds: {self.test_folds}"
 
-		return "[CROSS-VALIDATION] " \
-			f"Sub-sample ratio: {self.sub_sample_ratio}" \
-			f" | Train ratio: {self.train_ratio}" \
-			f" | Val ratio: {self.val_ratio}" \
-			f" | {test_str}"
+		return _format_block("[CROSS-VALIDATION]", [
+			f"Sub-sample ratio: {self.sub_sample_ratio}",
+			f"Train ratio: {self.train_ratio}",
+			f"Val ratio: {self.val_ratio}",
+			test_str,
+		])
 
 		# end
 
@@ -648,7 +668,10 @@ class PreprocessingConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[PREPROCESSING] Strategy: {self.strategy} | Apply length mask? {self.apply_length_mask}"
+		return _format_block("[PREPROCESSING]", [
+			f"Strategy: {self.strategy}",
+			f"Apply length mask? {self.apply_length_mask}",
+		])
 
 		# end
 
@@ -719,17 +742,22 @@ class TrainingConfig:
 		# end
 
 	def __repr__(self) -> str:
-		es_str = \
-			f"{self.early_stopping}" \
-			f" | Monitored metric: {self.monitored_metric}" \
-			f" | Patience: {self.patience}" \
-			f" | Min delta: {self.min_delta}" \
-			if self.early_stopping else "disabled"
+		items = [
+			f"Epochs: {self.epochs}",
+			f"Batch size: {self.batch_size}",
+			f"Early stopping: {self.early_stopping}" if self.early_stopping else "Early stopping: disabled",
+		]
 
-		return \
-			f"[TRAINING] " \
-			f"Epochs: {self.epochs} | Batch size: {self.batch_size}\n" \
-			f"           Early stopping: {es_str}"
+		if self.early_stopping:
+			items.extend([
+				f"Monitored metric: {self.monitored_metric}",
+				f"Patience: {self.patience}",
+				f"Min delta: {self.min_delta}",
+			])
+
+		return _format_block("[TRAINING]", items)
+
+		# end
 
 	# end class
 
@@ -805,7 +833,30 @@ class OptimizerConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[OPTIMIZER] {self.name} | Learning rate: {self.learning_rate}"
+		items = [
+			f"Name: {self.name}",
+			f"Learning rate: {self.learning_rate}",
+			f"Weight decay: {self.weight_decay}",
+		]
+
+		if self.name in ("Adam", "AdamW"):
+			items.extend([
+				f"Beta1: {self.beta1}",
+				f"Beta2: {self.beta2}",
+				f"Epsilon: {self.epsilon}",
+			])
+
+		elif self.name == "SGD":
+			items.append(f"Momentum: {self.momentum}")
+
+		elif self.name == "RMSprop":
+			items.extend([
+				f"Alpha: {self.alpha}",
+				f"Momentum: {self.momentum}",
+				f"Epsilon: {self.epsilon}",
+			])
+
+		return _format_block("[OPTIMIZER]", items)
 
 		# end
 
@@ -877,7 +928,21 @@ class SchedulerConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[SCHEDULER] {self.name}"
+		items = [f"Name: {self.name}"]
+
+		if self.name == "OneCycleSched":
+			items.append(f"Max LR: {self.max_lr}")
+
+		elif self.name == "LinearSched":
+			items.append(f"Start factor: {self.start_factor}")
+
+		elif self.name == "StepSched":
+			items.extend([
+				f"Step size: {self.step_size}",
+				f"Gamma: {self.gamma}",
+			])
+
+		return _format_block("[SCHEDULER]", items)
 
 		# end
 
@@ -939,7 +1004,9 @@ class LossConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return f"[LOSS] {self.name}"
+		return _format_block("[LOSS]", [
+			f"Name: {self.name}",
+		])
 
 		# end
 
@@ -1016,11 +1083,12 @@ class QuantumConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return \
-			f"[QUANTUM] Layers: {self.q_layers}" \
-			f" | Simulator: {self.simulator}" \
-			f" | Qubits: {self.n_qubits}" \
-			f" | Shots: {self.n_shots}"
+		return _format_block("[QUANTUM]", [
+			f"Layers: {self.q_layers}",
+			f"Simulator: {self.simulator}",
+			f"Qubits: {self.n_qubits}",
+			f"Shots: {self.n_shots}",
+		])
 
 		# end
 
@@ -1061,12 +1129,12 @@ class FitConfig:
 		)
 
 	def __repr__(self) -> str:
-		return \
-			"[FIT] \n" \
-			f"{self.training!r} \n" \
-			f"{self.optimizer!r} \n" \
-			f"{self.scheduler!r} \n" \
-			f"{self.loss!r}"
+		return _format_block("[FIT]", [
+			repr(self.training),
+			repr(self.optimizer),
+			repr(self.scheduler),
+			repr(self.loss),
+		])
 
 		# end
 
@@ -1088,8 +1156,8 @@ class BranchConfig:
 	preprocessing: PreprocessingConfig
 	""" Input preprocessing strategy and masking settings for this branch. """
 
-	fit: FitConfig
-	""" Training, optimizer, scheduler, and loss configuration used when training this branch in unimodal mode. """
+	fit: FitConfig | None
+	""" Training, optimizer, scheduler, and loss configuration for unimodal training or branch pre-training in multimodal mode. Must be set for unimodal models; may be None for multimodal branches trained jointly. """
 
 	quantum: QuantumConfig | None
 	""" A custom object containing the quantum configuration for the model. Whether the model uses a quantum configuration or not is determined by "is_quantum" property. """
@@ -1154,6 +1222,9 @@ class BranchConfig:
 		# end
 
 	def __post_init__(self) -> None:
+		if self.fit is not None and not isinstance(self.fit, FitConfig):
+			raise ValueError("Il campo 'fit' del branch deve essere un oggetto FitConfig o None.")
+
 		if self.input_kind not in ['packets', 'histograms']:
 			raise NotImplementedError(
 				f"Tipo di input '{self.input_kind}' non supportato. "
@@ -1194,14 +1265,17 @@ class BranchConfig:
 		# end
 
 	def __repr__(self) -> str:
-		quantum_str = f"\n{self.quantum!r}" if self.is_quantum else ""
+		items = [
+			f"Input kind: {self.input_kind}",
+			f"Architecture: {self.architecture}",
+			repr(self.preprocessing),
+		]
+		if self.fit is not None:
+			items.append(repr(self.fit))
+		if self.is_quantum:
+			items.append(repr(self.quantum))
 
-		return (
-			f"[BRANCH: {self.name}] {self.input_kind} | Architecture: {self.architecture} \n"
-			f"{self.preprocessing!r} \n"
-			f"{self.fit!r}"
-			f"{quantum_str}"
-		)
+		return _format_block(f"[BRANCH: {self.name}]", items)
 
 		# end
 
@@ -1223,8 +1297,8 @@ class FusionConfig:
 	normalize_features: bool
 	""" Whether to independently normalize each branch's feature vector before applying fusion strategy. """
 
-	fit: FitConfig
-	""" Training, optimizer, scheduler, and loss configuration used for the joint multimodal training loop. """
+	fine_tuning: FitConfig | None
+	""" Training, optimizer, scheduler, and loss configuration for the optional fine-tuning stage after joint multimodal training. If None, no fine-tuning stage is executed. """
 
 	@classmethod
 	def from_defaults(cls) -> "FusionConfig":
@@ -1233,7 +1307,7 @@ class FusionConfig:
 			hidden_dim= None,
 			dropout= 0.0,
 			normalize_features= False,
-			fit= FitConfig.from_defaults(),
+			fine_tuning= None
 		)
 
 		# end
@@ -1245,6 +1319,9 @@ class FusionConfig:
 		# end
 
 	def __post_init__(self) -> None:
+		if self.fine_tuning is not None and not isinstance(self.fine_tuning, FitConfig):
+			raise ValueError("Il campo 'fine_tuning' della fusione deve essere un oggetto FitConfig o None.")
+
 		if self.strategy not in ['concat']:
 			raise NotImplementedError(
 				f"Strategia di fusione '{self.strategy}' non supportata. "
@@ -1268,18 +1345,25 @@ class FusionConfig:
 		# end
 
 	def __repr__(self) -> str:
-		hidden_str = (
-			f"Hidden dim: {self.hidden_dim} | Dropout: {self.dropout}"
-			if self.hidden_dim is not None
-			else "Linear head"
-		)
+		items = [f"Strategy: {self.strategy}"]
 
-		return (
-			f"[FUSION] Strategy: {self.strategy}"
-			f" | {hidden_str}"
-			f" | Normalize features? {self.normalize_features} \n"
-			f"{self.fit!r}"
-		)
+		if self.hidden_dim is not None:
+			items.extend([
+				f"Hidden dim: {self.hidden_dim}",
+				f"Dropout: {self.dropout}",
+			])
+		else:
+			items.append("Head: Linear head")
+
+		items.append(f"Normalize features? {self.normalize_features}")
+
+		if self.fine_tuning is not None:
+			items.append(_format_block(
+				"[FINE TUNING]",
+				[repr(self.fine_tuning)]
+			))
+
+		return _format_block("[FUSION]", items)
 
 		# end
 
@@ -1292,8 +1376,11 @@ class ModelConfig:
 	branches: tuple[BranchConfig, ...]
 	""" Non-empty tuple of BranchConfig instances representing the input-processing branches of the model. """
 
+	joint: FitConfig | None
+	""" Training, optimizer, scheduler, and loss configuration for the joint multimodal training stage. Must be None for unimodal models and a FitConfig instance for multimodal models. """
+
 	fusion: FusionConfig | None
-	""" Configuration of the fusion head and joint training for multimodal models. Must be None for unimodal models. """
+	""" Configuration of the fusion head and optional fine-tuning stage for multimodal models. Must be None for unimodal models. """
 
 	@classmethod
 	def from_defaults(cls) -> "ModelConfig":
@@ -1301,6 +1388,7 @@ class ModelConfig:
 			branches= (
 				BranchConfig.from_defaults(),
 			),
+			joint= None,
 			fusion= None,
 		)
 
@@ -1386,27 +1474,49 @@ class ModelConfig:
 			)
 
 		if self.is_unimodal:
+			if self.branch.fit is None:
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"Parametri di addestramento (FitConfig) nel branch mancanti."
+				)
+
+			if self.joint is not None:
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"Parametri di addestramento congiunto (FitConfig) non ammessi per modelli unimodali."
+				)
+
 			if self.fusion is not None:
 				raise ValueError(
 					"Errore nell'istanziazione di ModelConfig: \n"
 					"FusionConfig non ammessa per modelli unimodali."
 				)
 
-		elif not isinstance(self.fusion, FusionConfig):
-			raise ValueError(
-				"Errore nell'istanziazione di ModelConfig: \n"
-				"La sezione 'fusion' deve essere un oggetto FusionConfig."
-			)
+		else:
+			if not isinstance(self.joint, FitConfig):
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"La sezione 'joint' deve essere un oggetto FitConfig."
+				)
+
+			if not isinstance(self.fusion, FusionConfig):
+				raise ValueError(
+					"Errore nell'istanziazione di ModelConfig: \n"
+					"La sezione 'fusion' deve essere un oggetto FusionConfig."
+				)
 
 		# end
 
 	def __repr__(self) -> str:
-		description = "\n".join(repr(branch) for branch in self.branches)
+		items = [repr(branch) for branch in self.branches]
 
-		if self.is_multimodal:
-			description += f"\n{self.fusion!r}"
+		if self.joint is not None:
+			items.append(_format_block("[JOINT]", [repr(self.joint)]))
 
-		return description
+		if self.fusion is not None:
+			items.append(repr(self.fusion))
+
+		return _format_block("[MODEL]", items)
 
 		# end
 
@@ -1453,10 +1563,11 @@ class FlagsConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return \
-			f"[FLAGS] " \
-			f"Print debug? {self.debug} | Print debug in traffic converter? {self.debug_cycle} \n" \
-			f"        Save output? {self.save_output}"
+		return _format_block("[FLAGS]", [
+			f"Print debug? {self.debug}",
+			f"Print debug in traffic converter? {self.debug_cycle}",
+			f"Save output? {self.save_output}",
+		])
 
 		# end
 
@@ -1620,25 +1731,26 @@ class LaunchConfig:
 		# end
 
 	def __repr__(self) -> str:
-
 		mode_str = "Training" if self.exec_mode_train else "Evaluation"
-		session_id_str = f" | Esperimento sorgente: {self.source_session_id}" if self.source_session_id is not None else ""
-		config_str = ' | Config: ' + self.requested_config if self.requested_config else ''
-		flows_str = f"\n[FLOWS TO INSPECT] {', '.join(map(str, self.flows_to_inspect))}" if self.flows_to_inspect is not None else ""
+		items = [f"Mode: {mode_str}"]
 
-		return \
-			"[LAUNCH] " \
-			f"{mode_str}" \
-			f"{session_id_str}" \
-			f"{config_str}" \
-			"\n[DATASET] " \
-			f"{self.dataset}" \
-			"\n[REQUESTED] " \
-			f"Device: {self.requested_device} | " \
-			f"Data type: {self.requested_dtype} | " \
-			f"Random seed: {self.random_seed} " \
-			f"{flows_str}"
+		if self.source_session_id is not None:
+			items.append(f"Esperimento sorgente: {self.source_session_id}")
 
+		if self.requested_config:
+			items.append(f"Config: {self.requested_config}")
+
+		items.extend([
+			f"Dataset: {self.dataset}",
+			f"Device: {self.requested_device}",
+			f"Data type: {self.requested_dtype}",
+			f"Random seed: {self.random_seed}",
+		])
+
+		if self.flows_to_inspect is not None:
+			items.append(f"Flows to inspect: {', '.join(map(str, self.flows_to_inspect))}")
+
+		return _format_block("[LAUNCH]", items)
 
 		# end
 
@@ -1692,16 +1804,16 @@ class EnvironmentConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return \
-			f"[ENVIRONMENT] \n" \
-			f"\ttorch_version = {self.torch_version} \n" \
-			f"\tnumpy_version = {self.numpy_version} \n" \
-			f"\tpandas_version = {self.pandas_version} \n" \
-			f"\tscipy_version = {self.scipy_version} \n" \
-			f"\tsklearn_version = {self.sklearn_version} \n" \
-			f"\tmatplotlib_version = {self.matplotlib_version} \n" \
-			f"\tseaborn_version = {self.seaborn_version} \n" \
-			f"\tpennylane_version = {self.pennylane_version}"
+		return _format_block("[ENVIRONMENT]", [
+			f"torch_version = {self.torch_version}",
+			f"numpy_version = {self.numpy_version}",
+			f"pandas_version = {self.pandas_version}",
+			f"scipy_version = {self.scipy_version}",
+			f"sklearn_version = {self.sklearn_version}",
+			f"matplotlib_version = {self.matplotlib_version}",
+			f"seaborn_version = {self.seaborn_version}",
+			f"pennylane_version = {self.pennylane_version}",
+		])
 
 		# end
 
@@ -1805,19 +1917,19 @@ class SessionConfig:
 		#	------------------------------------------------------------	#
 		#	Costruzione dell'istanza.
 
-		def _build_fit(fit_dict: dict) -> FitConfig:
+		def _build_fit(fit_dict: dict, name: str) -> FitConfig:
 
 			#	--------------------------------------------------------	#
 			#	Validazione dell'input.
 
 			if not isinstance(fit_dict, dict):
-				raise ValueError("La sezione 'fit' deve essere rappresentata da un oggetto JSON.")
+				raise ValueError(f"La sezione '{name}' deve essere rappresentata da un oggetto JSON.")
 
 			required_sections = {"training", "optimizer", "scheduler", "loss"}
 			unknown_sections = fit_dict.keys() - required_sections
 			if unknown_sections:
 				raise ValueError(
-					"Sezioni sconosciute in 'fit': "
+					f"Sezioni sconosciute in '{name}': "
 					f"{sorted(unknown_sections)}"
 				)
 
@@ -1828,15 +1940,15 @@ class SessionConfig:
 				missing_sections = required_sections - fit_dict.keys()
 				if missing_sections:
 					raise ValueError(
-						"Chiavi mancanti nella sezione 'fit': "
+						f"Chiavi mancanti nella sezione '{name}': "
 						f"{sorted(missing_sections)}"
 					)
 
 				return FitConfig(
-					training= _instantiate(TrainingConfig, fit_dict["training"], "fit.training"),
-					optimizer= _instantiate(OptimizerConfig, fit_dict["optimizer"], "fit.optimizer"),
-					scheduler= _instantiate(SchedulerConfig, fit_dict["scheduler"], "fit.scheduler"),
-					loss= _instantiate(LossConfig, fit_dict["loss"], "fit.loss"),
+					training= _instantiate(TrainingConfig, fit_dict["training"], f"{name}.training"),
+					optimizer= _instantiate(OptimizerConfig, fit_dict["optimizer"], f"{name}.optimizer"),
+					scheduler= _instantiate(SchedulerConfig, fit_dict["scheduler"], f"{name}.scheduler"),
+					loss= _instantiate(LossConfig, fit_dict["loss"], f"{name}.loss"),
 				)
 
 			#	--------------------------------------------------------	#
@@ -1852,10 +1964,10 @@ class SessionConfig:
 			loss_dict = fit_dict.get("loss", {})
 
 			if not all(isinstance(d, dict) for d in (training_dict, optimizer_dict, scheduler_dict, loss_dict)):
-				raise ValueError("Le sotto-sezioni di 'fit' devono essere oggetti JSON.")
+				raise ValueError(f"Le sotto-sezioni di '{name}' devono essere oggetti JSON.")
 
 			# Aggiorna i dizionari con gli eventuali override specificati.
-			optimizer = _apply_overrides(fit_defaults.optimizer, optimizer_dict, "fit.optimizer")
+			optimizer = _apply_overrides(fit_defaults.optimizer, optimizer_dict, f"{name}.optimizer")
 
 			# Ritorna l'istanza finale.
 			return FitConfig(
@@ -1864,20 +1976,20 @@ class SessionConfig:
 						epochs=training_dict.get("epochs", fit_defaults.training.epochs),
 					),
 					training_dict,
-					"fit.training",
+					f"{name}.training",
 				),
 				optimizer= optimizer,
 				scheduler= _apply_overrides(
 					SchedulerConfig.from_defaults(optimizer.learning_rate),
 					scheduler_dict,
-					"fit.scheduler",
+					f"{name}.scheduler",
 				),
-				loss= _apply_overrides(fit_defaults.loss, loss_dict, "fit.loss"),
+				loss= _apply_overrides(fit_defaults.loss, loss_dict, f"{name}.loss"),
 			)
 
 			# end _build_fit
 
-		def _build_branch(branch_dict: dict) -> BranchConfig:
+		def _build_branch(branch_dict: dict, is_multimodal: bool) -> BranchConfig:
 
 			if not isinstance(branch_dict, dict):
 				raise ValueError("La sezione 'branches' deve contenere oggetti JSON.")
@@ -1898,6 +2010,9 @@ class SessionConfig:
 						f"{sorted(missing_sections)}"
 					)
 
+				fit_dict = branch_dict["fit"]
+				fit = _build_fit(fit_dict, name="fit") if fit_dict is not None else None
+
 				quantum_dict = branch_dict.get("quantum")
 				if quantum_dict is not None and not isinstance(quantum_dict, dict):
 					raise ValueError("La sezione 'quantum' deve essere un oggetto JSON o null.")
@@ -1909,7 +2024,7 @@ class SessionConfig:
 					preprocessing= _instantiate(
 						PreprocessingConfig, branch_dict["preprocessing"], "branch.preprocessing"
 					),
-					fit= _build_fit(branch_dict["fit"]),
+					fit= fit,
 					quantum= (
 						_instantiate(QuantumConfig, quantum_dict, "branch.quantum")
 						if quantum_dict is not None
@@ -1932,19 +2047,31 @@ class SessionConfig:
 			# Recupera la configurazione base predefinita per BranchConfig.
 			branch_defaults = BranchConfig.from_defaults()
 
-			# Estrae e convalida le sotto-sezioni dal dizionario.
-			preprocessing_dict = branch_dict.get("preprocessing", {})
-			fit_dict = branch_dict.get("fit", {})
-
-			if not all(isinstance(d, dict) for d in (preprocessing_dict, fit_dict)):
-				raise ValueError("Le sotto-sezioni del branch devono essere oggetti JSON.")
-
 			# Costruisce le singole sotto-configurazioni combinando i default con gli override.
+			# Preprocessing
+			preprocessing_dict = branch_dict.get("preprocessing", {})
+			if not isinstance(preprocessing_dict, dict):
+				raise ValueError("La sotto-sezione 'preprocessing' del branch deve essere un oggetto JSON.")
+
 			preprocessing = _apply_overrides(
 				branch_defaults.preprocessing, preprocessing_dict, "branch.preprocessing"
 			)
-			fit = _build_fit(fit_dict)
 
+			# Fit
+			fit_dict = branch_dict.get("fit", None)
+
+			# Per i modelli multimodali, omettere 'fit' o usare 'fit: null' significa nessun pre-training. Invece, 'fit: {}' abilita il pre-training con i valori di default.
+			# Per i modelli unimodali, omettere 'fit' continua a usare i valori di default e 'fit: null' non consente l'istanziazione di ModelConfig.
+			if "fit" not in branch_dict:
+				fit = None if is_multimodal else branch_defaults.fit
+			elif fit_dict is None:
+				fit = None
+			elif isinstance(fit_dict, dict):
+				fit = _build_fit(fit_dict, name="fit")
+			else:
+				raise ValueError("La sotto-sezione 'fit' del branch deve essere un oggetto JSON o null.")
+
+			# Quantum
 			# Risolve l'architettura per determinare se istanziare o escludere QuantumConfig.
 			quantum_dict = branch_dict.get("quantum")
 			architecture = branch_dict.get("architecture", branch_defaults.architecture)
@@ -2092,7 +2219,7 @@ class SessionConfig:
 				if not isinstance(model_dict, dict):
 					raise ValueError("La sezione 'model' deve essere rappresentata da un oggetto JSON.")
 
-				unknown_model_sections = model_dict.keys() - {"branches", "fusion"}
+				unknown_model_sections = model_dict.keys() - {"branches", "joint", "fusion"}
 				if unknown_model_sections:
 					raise ValueError(
 						"Sezioni sconosciute in 'model': "
@@ -2103,52 +2230,86 @@ class SessionConfig:
 				if not isinstance(branches_list, list) or not branches_list:
 					raise ValueError("La sezione 'model.branches' deve essere una lista JSON non vuota.")
 
-				branches = tuple(_build_branch(b) for b in branches_list)
-				is_multimodal = len(branches) > 1
+				is_multimodal = len(branches_list) > 1
+				branches = tuple(
+					_build_branch(b, is_multimodal=is_multimodal)
+					for b in branches_list
+				)
 
 				# Non si controlla isinstance(..., dict) perché il valore None è consentito.
-				fusion_dict = model_dict.get("fusion")
+				joint_dict = model_dict.get("joint", None)
+				fusion_dict = model_dict.get("fusion", None)
 
 				if not partial:
+					joint = (
+						_build_fit(joint_dict, name="joint")
+						if joint_dict is not None
+						else None
+					)
+
 					if fusion_dict is None:
 						fusion = None
-					elif not isinstance(fusion_dict, dict):
-						raise ValueError("La sezione 'model.fusion' deve essere un oggetto JSON o null.")
-					else:
-						if "fit" not in fusion_dict:
-							raise ValueError("Chiave mancante nella sezione 'model.fusion': ['fit']")
+					elif isinstance(fusion_dict, dict):
+						if "fine_tuning" not in fusion_dict:
+							raise ValueError("Chiave mancante nella sezione 'model.fusion': ['fine_tuning']")
 
-						fit = _build_fit(fusion_dict["fit"])
-						fusion_overrides = {k: v for k, v in fusion_dict.items() if k != "fit"}
+						fine_tuning_dict = fusion_dict["fine_tuning"]
+						fine_tuning = (
+							_build_fit(fine_tuning_dict, name="fine_tuning")
+							if fine_tuning_dict is not None
+							else None
+						)
+
+						fusion_overrides = {k: v for k, v in fusion_dict.items() if k != "fine_tuning"}
 						fusion = _instantiate(
 							FusionConfig,
-							{**fusion_overrides, "fit": fit},
+							{**fusion_overrides, "fine_tuning": fine_tuning},
 							"model.fusion",
 						)
+					else:
+						raise ValueError("La sezione 'model.fusion' deve essere un oggetto JSON o null.")
 
 				else:
 
 					# Modello unimodale.
 					if not is_multimodal:
+						if joint_dict is not None:
+							raise ValueError("La sezione 'model.joint' non è ammessa per modelli unimodali.")
 						if fusion_dict is not None:
-							raise ValueError("FusionConfig non ammessa per modelli unimodali.")
+							raise ValueError("La sezione 'model.fusion' non è ammessa per modelli unimodali.")
+
+						joint = None
 						fusion = None
 
-					# Modello multimodale: richiede la strategia di fusione (e il relativo blocco 'fit').
+					# Modello multimodale: richiede la strategia di fusione (e il relativo blocco 'fine_tuning').
 					# Costruzione di FusionConfig: se omessa nel JSON parziale usa i default, altrimenti integra gli override.
 					else:
-						if fusion_dict is None:
-							fusion = FusionConfig.from_defaults()
-						elif isinstance(fusion_dict, dict):
-							fit_dict = fusion_dict.get("fit", {})
-							if not isinstance(fit_dict, dict):
-								raise ValueError("La sezione 'model.fusion.fit' deve essere un oggetto JSON.")
+						if "joint" not in model_dict:
+							joint = FitConfig.from_defaults()
+						elif joint_dict is None:
+							raise ValueError("La sezione 'model.joint' non può essere null per modelli multimodali.")
+						else:
+							joint = _build_fit(joint_dict, name="joint")
 
-							fit = _build_fit(fit_dict)
-							fusion_overrides = {k: v for k, v in fusion_dict.items() if k != "fit"}
+						if "fusion" not in model_dict:
+							fusion = FusionConfig.from_defaults()
+						elif fusion_dict is None:
+							raise ValueError("La sezione 'model.fusion' non può essere null per modelli multimodali.")
+						elif isinstance(fusion_dict, dict):
+							fine_tuning_dict = fusion_dict.get("fine_tuning", None)
+							if fine_tuning_dict is not None and not isinstance(fine_tuning_dict, dict):
+								raise ValueError("La sezione 'model.fusion.fine_tuning' deve essere un oggetto JSON o null.")
+
+							fine_tuning = (
+								_build_fit(fine_tuning_dict, name="fine_tuning")
+								if fine_tuning_dict is not None
+								else None
+							)
+
+							fusion_overrides = {k: v for k, v in fusion_dict.items() if k != "fine_tuning"}
 							fusion = _apply_overrides(
 								FusionConfig.from_defaults(),
-								{**fusion_overrides, "fit": fit},
+								{**fusion_overrides, "fine_tuning": fine_tuning},
 								"model.fusion",
 							)
 						else:
@@ -2156,7 +2317,7 @@ class SessionConfig:
 
 						# end if is_multimodal
 
-				model = ModelConfig(branches=branches, fusion=fusion)
+				model = ModelConfig(branches=branches, joint=joint, fusion=fusion)
 
 			else:
 				model = ModelConfig.from_defaults()
@@ -2191,16 +2352,16 @@ class SessionConfig:
 		if self.model.is_unimodal:
 			return self.model.branch.fit
 
-		return self.model.fusion.fit
+		return self.model.joint
 
 		# end
 
 	def __repr__(self) -> str:
-		return \
-			"[SESSION INFORMATION]\n" \
-			f"{self.traffic!r} \n" \
-			f"{self.kfold!r} \n" \
-			f"{self.model!r}"
+		return _format_block("[SESSION INFORMATION]", [
+			repr(self.traffic),
+			repr(self.kfold),
+			repr(self.model),
+		])
 
 		# end
 
@@ -2356,14 +2517,15 @@ class RuntimeConfig:
 		# end
 
 	def __repr__(self) -> str:
+		items = [
+			repr(self.flags),
+			repr(self.launch),
+		]
 
-		env_str = f"\n{self.environment!r}" if self.flags.debug else ""
+		if self.flags.debug:
+			items.append(repr(self.environment))
 
-		return \
-			f"[RUNTIME INFORMATION]\n" \
-			f"{self.flags!r}\n" \
-			f"{self.launch!r}" \
-			f"{env_str}"
+		return _format_block("[RUNTIME INFORMATION]", items)
 
 		# end
 
@@ -2519,11 +2681,11 @@ class ExecutionConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return \
-			"[EXECUTION INFORMATION] \n" \
-			f"[ID] {self.session_id} \n" \
-			f"[CLASSIC BRANCH] {self.classical_device} | {self.classical_dtype} \n" \
-			f"[QUANTUM BRANCH] {self.quantum_device} | {self.quantum_dtype}"
+		return _format_block("[EXECUTION INFORMATION]", [
+			f"ID: {self.session_id}",
+			f"Classic branch: {self.classical_device} | {self.classical_dtype}",
+			f"Quantum branch: {self.quantum_device} | {self.quantum_dtype}",
+		])
 
 		# end
 
