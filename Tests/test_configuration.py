@@ -24,6 +24,10 @@ from Source import configuration as c
 #   Definizione dei test
 
 class ConfigurationTests(unittest.TestCase):
+
+    #   -----------------------------------------------------------------   #
+    #   Funzioni di utilità
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -48,12 +52,225 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 01, 02
+    #   Configurazione unimodale con 'fit' omesso (default) o 'fit: null' in JSON parziale.
+
+    def test_unimodal_partial_fit_omitted_or_null(self):
+        # TEST 01: Configurazione unimodale con fit.
+        # Risultato atteso: Successo.
+        sc = self.load([{"name": "single"}])
+        self.assertIsInstance(sc.model.branch.fit, c.FitConfig)
+        self.assertIs(sc.fit, sc.model.branch.fit)
+        self.assertIsNone(sc.model.joint)
+        self.assertIsNone(sc.model.fusion)
+
+        # TEST 02: Configurazione unimodale senza fit ('fit: null').
+        # Risultato atteso: ValueError.
+        with self.assertRaisesRegex(ValueError, r"\bFitConfig\b"):
+            self.load([{"name": "single", "fit": None}])
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 03, 04
+    #   Configurazione unimodale con sezioni 'joint' o 'fusion' specificate.
+    #   Risultato atteso: ValueError (per entrambi i test).
+
+    def test_unimodal_rejects_joint_or_fusion(self):
+        for section in ("joint", "fusion"):
+            with self.subTest(section=section):
+                # TEST 03: Configurazione unimodale con 'joint'.
+                # TEST 04: Configurazione unimodale con 'fusion'.
+                with self.assertRaisesRegex(ValueError, rf"model\.{section}"):
+                    self.load([{"name": "single"}], **{section: {}})
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 05, 13, 15, 16, 18
+    #   Modello multimodale J con tre branch sullo stesso input_kind e nomi distinti.
+    #   Risultato atteso: Successo (fit omesso/null -> None, fine_tuning disattivato).
+
+    def test_same_input_distinct_names_and_repr(self):
+        # TEST 05: Addestramento multimodale congiunto (J).
+        # TEST 13: Più branch con lo stesso input_kind compatibile.
+        # TEST 15: Multimodale con 'fit: null'.
+        # TEST 16: Multimodale con 'fit' omesso nel JSON parziale.
+        # TEST 18: 'fine_tuning' non impostato/null.
+        sc = self.load(
+            [{"name": "first"}, {"name": "second"}, {"name": "third"}],
+            joint={"training": {"batch_size": 64}},
+            fusion={"hidden_dim": 128}
+        )
+
+        self.assertEqual([b.name for b in sc.model.branches], ["first", "second", "third"])
+        self.assertEqual({b.input_kind for b in sc.model.branches}, {"packets"})
+        self.assertIs(sc.fit, sc.model.joint)
+        self.assertEqual(sc.fit.training.batch_size, 64)
+        self.assertIsNone(sc.model.fusion.fine_tuning)
+        self.assertTrue(all(b.fit is None for b in sc.model.branches))
+        self.assertIn("[FUSION]", repr(sc))
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 06
+    #   Addestramento multimodale congiunto con fine-tuning (J+FT) e senza pre-training.
+    #   Risultato atteso: Successo.
+
+    def test_joint_plus_fine_tuning_without_pretraining(self):
+        sc = self.load(
+            [{"name": "first"}, {"name": "second"}],
+            joint={"training": {"batch_size": 64}},
+            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
+        )
+
+        self.assertTrue(all(b.fit is None for b in sc.model.branches))
+        self.assertIs(sc.fit, sc.model.joint)
+        self.assertEqual(sc.fit.training.batch_size, 64)
+        self.assertEqual(sc.model.fusion.fine_tuning.training.batch_size, 16)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 07, 08, 09, 14
+    #   Rifiuto delle varianti di pre-training nei modelli multimodali.
+    #   Risultato atteso: NotImplementedError.
+
+    def test_multimodal_rejects_pretraining_variants(self):
+        cases = [
+            (
+                # TEST 07: PT+J+FT.
+                "PT+J+FT",
+                [{"name": "a", "fit": {}}, {"name": "b", "fit": {}}],
+                {"joint": {}, "fusion": {"fine_tuning": {}}},
+            ),
+            (
+                # TEST 08: PT+J.
+                "PT+J",
+                [{"name": "a", "fit": {}}, {"name": "b", "fit": {}}],
+                {"joint": {}, "fusion": {"fine_tuning": None}},
+            ),
+            (
+                # TEST 09: Pre-training parziale.
+                # TEST 14: Multimodale con 'fit: {}'.
+                "PT_parziale",
+                [
+                    {"name": "pretrained", "fit": {}},
+                    {"name": "omitted"},
+                    {"name": "disabled", "fit": None},
+                ],
+                {},
+            ),
+        ]
+
+        for label, branches, model_kwargs in cases:
+            with self.subTest(case=label):
+                with self.assertRaisesRegex(NotImplementedError, "Pre-training"):
+                    self.load(branches, **model_kwargs)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 10, 11
+    #   Modello multimodale con 'joint' o 'fusion' esplicitamente null.
+    #   Risultato atteso: ValueError.
+
+    def test_multimodal_rejects_explicit_null_joint_or_fusion(self):
+        branches = [{"name": "first"}, {"name": "second"}]
+        self.assertTrue(self.load(branches).model.is_multimodal)
+
+        for section in ("joint", "fusion"):
+            with self.subTest(section=section):
+                # TEST 10: Multimodale senza 'joint' (null).
+                # TEST 11: Multimodale senza 'fusion' (null).
+                with self.assertRaisesRegex(
+                    ValueError, rf"model\.{section}.*null"
+                ):
+                    self.load(branches, **{section: None})
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 12
+    #   Modello multimodale con nomi dei branch duplicati.
+    #   Risultato atteso: ValueError.
+
+    def test_duplicate_names_rejected(self):
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.load([{"name": "duplicate"}, {"name": "duplicate"}])
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 17
+    #   Modello multimodale con 'fine_tuning: {}' nel JSON parziale.
+    #   Risultato atteso: Attivazione FT con i valori di default di FitConfig.
+
+    def test_multimodal_fine_tuning_empty_dict_enables_defaults(self):
+        sc = self.load(
+            [{"name": "first"}, {"name": "second"}],
+            fusion={"fine_tuning": {}},
+        )
+
+        self.assertTrue(sc.model.has_fine_tuning)
+        self.assertEqual(sc.model.fusion.fine_tuning, c.FitConfig.from_defaults())
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 19
+    #   Serializzazione e deserializzazione (round-trip) di una configurazione J+FT.
+    #   Risultato atteso: Configurazione equivalente all'originale.
+
+    def test_joint_plus_fine_tuning_snapshot_round_trip(self):
+        original = self.load(
+            [{"name": "first"}, {"name": "second"}],
+            joint={"training": {"batch_size": 64}},
+            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
+        )
+
+        path = self.write(asdict(original))
+        restored = c.SessionConfig.from_json(path, partial=False)
+
+        self.assertEqual(restored, original)
+        self.assertTrue(all(b.fit is None for b in restored.model.branches))
+        self.assertIs(restored.fit, restored.model.joint)
+        self.assertEqual(restored.fit.training.batch_size, 64)
+        self.assertEqual(restored.model.fusion.fine_tuning.training.batch_size, 16)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 20
+    #   Accesso alla proprietà 'model.branch' su un modello multimodale.
+    #   Risultato atteso: AttributeError.
+
+    def test_multimodal_branch_property_raises(self):
+        sc = self.load([{"name": "first"}, {"name": "second"}])
+
+        with self.assertRaisesRegex(AttributeError, "unimodali"):
+            _ = sc.model.branch
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 21
+    #   Creazione della configurazione di default tramite CLI vuota.
+    #   Risultato atteso: Successo (uguale a SessionConfig.from_defaults()).
+
     def test_defaults(self):
         sc = self.cli()
         self.assertEqual(sc, c.SessionConfig.from_defaults())
         self.assertIs(sc.fit, sc.model.branch.fit)
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 22
+    #   Override da CLI dei campi principali del branch unimodale.
+    #   Risultato atteso: Successo (valori aggiornati correttamente).
 
     def test_unimodal_cli(self):
         b = self.cli(
@@ -69,6 +286,11 @@ class ConfigurationTests(unittest.TestCase):
         )
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 23
+    #   Conservazione dei valori dipendenti dal JSON quando la CLI modifica altri campi.
+    #   Risultato atteso: Successo (patience e max_lr caricati dal JSON restano invariati).
 
     def test_json_values_survive_cli(self):
         branches = [{
@@ -94,6 +316,11 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 24
+    #   Modifica esplicita da CLI dei parametri dipendenti (patience e max_lr).
+    #   Risultato atteso: Successo (valori aggiornati ai flag CLI).
+
     def test_cli_changes_dependents_explicitly(self):
         b = self.cli(
             "--model.training.patience", "12",
@@ -104,6 +331,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertAlmostEqual(b.fit.scheduler.max_lr, 0.01)
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 25
+    #   Assenza di ricalcolo silenzioso dei default quando la CLI modifica epochs o learning_rate.
+    #   Risultato atteso: Successo (patience e max_lr mantengono i valori di default).
 
     def test_cli_does_not_recompute_defaults(self):
         b = self.cli(
@@ -117,6 +349,11 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 26
+    #   Configurazione da CLI di un modello quantistico con n_qubits e n_shots espliciti.
+    #   Risultato atteso: Successo (n_qubits=7, n_shots=None).
+
     def test_quantum_cli_with_explicit_qubits(self):
         b = self.cli(
             "--model.architecture", "ange_probs",
@@ -129,11 +366,21 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 27
+    #   Configurazione da CLI di un modello quantistico senza specificare n_qubits.
+    #   Risultato atteso: Successo (utilizza QuantumConfig.from_defaults()).
+
     def test_quantum_cli_without_explicit_qubits(self):
         b = self.cli("--model.architecture", "ange_probs").model.branch
         self.assertEqual(b.quantum, c.QuantumConfig.from_defaults())
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 28
+    #   Override parziale da CLI della sezione quantum su un JSON esistente.
+    #   Risultato atteso: Successo (n_qubits aggiornato, q_layers preservato dal JSON).
 
     def test_quantum_override_preserves_other_json_fields(self):
         b = self.load(
@@ -151,6 +398,11 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 29
+    #   Modello classico con flag quantistici passati da CLI.
+    #   Risultato atteso: Successo (flag quantistici ignorati, quantum=None).
+
     def test_classic_ignores_quantum_flags(self):
         branch = self.cli(
             "--model.architecture", "baseline",
@@ -162,28 +414,10 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
-    def test_same_input_distinct_names_and_repr(self):
-        sc = self.load(
-            [{"name": "first"}, {"name": "second"}, {"name": "third"}],
-            joint={"training": {"batch_size": 64}},
-            fusion={"hidden_dim": 128}
-        )
-
-        self.assertEqual([b.name for b in sc.model.branches], ["first", "second", "third"])
-        self.assertEqual({b.input_kind for b in sc.model.branches}, {"packets"})
-        self.assertIs(sc.fit, sc.model.joint)
-        self.assertEqual(sc.fit.training.batch_size, 64)
-        self.assertIsNone(sc.model.fusion.fine_tuning)
-        self.assertTrue(all(b.fit is None for b in sc.model.branches))
-        self.assertIn("[FUSION]", repr(sc))
-
-        # end
-
-    def test_duplicate_names_rejected(self):
-        with self.assertRaisesRegex(ValueError, "name"):
-            self.load([{"name": "duplicate"}, {"name": "duplicate"}])
-
-        # end
+    #   -----------------------------------------------------------------   #
+    #   TEST 30
+    #   Rifiuto degli override CLI del modello quando la configurazione è multimodale.
+    #   Risultato atteso: ValueError per ogni flag 'model.*'.
 
     def test_multimodal_rejects_model_flags(self):
         self.assertTrue(self.load([{"name": "a"}, {"name": "b"}]).model.is_multimodal)
@@ -192,15 +426,21 @@ class ConfigurationTests(unittest.TestCase):
             ("--model.quantum.n_qubits", "7"),
             ("--model.training.epochs", "90")
         ]
-    
+
         for flag, value in flag_value_list:
             with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "solo per modelli unimodali"):
                 self.load([{"name": "a"}, {"name": "b"}], flag, value)
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 31
+    #   Caricamento di uno snapshot multimodale completo tramite '--source_session_id'.
+    #   Risultato atteso: Successo (snapshot identico); ValueError con override CLI sul modello.
+
     def test_multimodal_snapshot_via_source(self):
         b = asdict(c.BranchConfig.from_defaults())
+        b["fit"] = None
         snapshot = asdict(c.SessionConfig.from_defaults())
         snapshot["model"] = dict(
             branches=[b, dict(b, name="second")],
@@ -217,12 +457,22 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 32
+    #   Utilizzo simultaneo di '--requested_config' e '--source_session_id'.
+    #   Risultato atteso: ValueError (parametri mutuamente esclusivi).
+
     def test_exclusive_sources(self):
         with self.assertRaisesRegex(ValueError, "mutuamente esclusivi"):
             self.cli("--requested_config", "config.json", "--source_session_id", "previous")
 
         # end
-    
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 33
+    #   Rifiuto di una sotto-sezione sconosciuta all'interno di 'fit'.
+    #   Risultato atteso: ValueError.
+
     def test_unknown_fit_section_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "optimzer"):
             self.load([{
@@ -230,6 +480,11 @@ class ConfigurationTests(unittest.TestCase):
             }])
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 34
+    #   Rifiuto di un valore stringa al posto di un booleano in 'RuntimeConfig.flags.debug'.
+    #   Risultato atteso: ValueError.
 
     def test_runtime_snapshot_rejects_string_debug_flag(self):
         runtime = c.RuntimeConfig.from_defaults()
@@ -249,86 +504,10 @@ class ConfigurationTests(unittest.TestCase):
 
         # end
 
-    def test_unimodal_partial_fit_omitted_or_null(self):
-        sc = self.load([{"name": "single"}])
-        self.assertIsInstance(sc.model.branch.fit, c.FitConfig)
-        self.assertIs(sc.fit, sc.model.branch.fit)
-        self.assertIsNone(sc.model.joint)
-        self.assertIsNone(sc.model.fusion)
-
-        with self.assertRaisesRegex(ValueError, r"\bFitConfig\b"):
-            self.load([{"name": "single", "fit": None}])
-
-        # end
-
-    def test_selective_pretraining_empty_fit_vs_omitted_and_null(self):
-        sc = self.load([
-            {"name": "pretrained", "fit": {}},
-            {"name": "omitted"},
-            {"name": "disabled", "fit": None},
-        ])
-
-        first, second, third = sc.model.branches
-        self.assertEqual(first.fit, c.FitConfig.from_defaults())
-        self.assertIsNone(second.fit)
-        self.assertIsNone(third.fit)
-        self.assertIs(sc.fit, sc.model.joint)
-        self.assertEqual(sc.model.joint, c.FitConfig.from_defaults())
-        self.assertEqual(sc.model.fusion, c.FusionConfig.from_defaults())
-        self.assertIsNone(sc.model.fusion.fine_tuning)
-
-        # end
-
-    def test_joint_plus_fine_tuning_without_pretraining(self):
-        sc = self.load(
-            [{"name": "first"}, {"name": "second"}],
-            joint={"training": {"batch_size": 64}},
-            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
-        )
-
-        self.assertTrue(all(b.fit is None for b in sc.model.branches))
-        self.assertIs(sc.fit, sc.model.joint)
-        self.assertEqual(sc.fit.training.batch_size, 64)
-        self.assertEqual(sc.model.fusion.fine_tuning.training.batch_size, 16)
-
-        # end
-
-    def test_multimodal_rejects_explicit_null_joint_or_fusion(self):
-        branches = [{"name": "first"}, {"name": "second"}]
-        self.assertTrue(self.load(branches).model.is_multimodal)
-
-        for section in ("joint", "fusion"):
-            with self.subTest(section=section):
-                with self.assertRaisesRegex(
-                    ValueError, rf"model\.{section}.*null"
-                ):
-                    self.load(branches, **{section: None})
-
-        # end
-
-    def test_three_stage_snapshot_round_trip(self):
-        original = self.load(
-            [
-                {"name": "first", "fit": {"training": {"batch_size": 24}}},
-                {"name": "second", "fit": {"training": {"batch_size": 32}}},
-            ],
-            joint={"training": {"batch_size": 64}},
-            fusion={"fine_tuning": {"training": {"batch_size": 16}}},
-        )
-
-        path = self.write(asdict(original))
-        restored = c.SessionConfig.from_json(path, partial=False)
-
-        self.assertEqual(restored, original)
-        self.assertEqual(
-            [b.fit.training.batch_size for b in restored.model.branches],
-            [24, 32],
-        )
-        self.assertIs(restored.fit, restored.model.joint)
-        self.assertEqual(restored.fit.training.batch_size, 64)
-        self.assertEqual(restored.model.fusion.fine_tuning.training.batch_size, 16)
-
-        # end
+    #   -----------------------------------------------------------------   #
+    #   TEST 35
+    #   Costruzione diretta di BranchConfig e FusionConfig con dizionari invalidi per 'fit' e 'fine_tuning'.
+    #   Risultato atteso: ValueError.
 
     def test_direct_construction_rejects_invalid_fit_types(self):
         with self.assertRaisesRegex(ValueError, "fit"):
@@ -338,6 +517,11 @@ class ConfigurationTests(unittest.TestCase):
             replace(c.FusionConfig.from_defaults(), fine_tuning={})
 
         # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 36
+    #   Serializzazione e deserializzazione (round-trip) di una configurazione unimodale.
+    #   Risultato atteso: Configurazione equivalente all'originale con 'joint' e 'fusion' nulli.
 
     def test_unimodal_snapshot_round_trip(self):
         original = self.load([{"name": "single"}])

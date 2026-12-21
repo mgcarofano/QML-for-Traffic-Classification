@@ -1298,7 +1298,7 @@ class FusionConfig:
 	""" Whether to independently normalize each branch's feature vector before applying fusion strategy. """
 
 	fine_tuning: FitConfig | None
-	""" Training, optimizer, scheduler, and loss configuration for the optional fine-tuning stage after joint multimodal training. If None, no fine-tuning stage is executed. """
+	""" Configuration for the optional fine-tuning stage performed after joint multimodal training. During this stage, all branch encoders are frozen and only the fusion classifier is further trained on the latent features extracted from the branches. If None, no fine-tuning stage is executed. """
 
 	@classmethod
 	def from_defaults(cls) -> "FusionConfig":
@@ -1373,6 +1373,9 @@ class FusionConfig:
 class ModelConfig:
 	""" Descrive la configurazione del modello completo. La configurazione delle componenti è demandata alle istanze BranchConfig e FusionConfig. """
 
+	#	----------------------------------------------------------------	#
+	#	Definizione e inizializzazione dei campi.
+
 	branches: tuple[BranchConfig, ...]
 	""" Non-empty tuple of BranchConfig instances representing the input-processing branches of the model. """
 
@@ -1405,23 +1408,38 @@ class ModelConfig:
 
 		# end
 
+	#	----------------------------------------------------------------	#
+	#	Proprietà sul numero di branch del modello.
+
 	@property
-	def is_multimodal(self) -> bool:
-		return len(self.branches) > 1
+	def num_branches(self) -> int:
+		return len(self.branches)
 
 		# end
 
 	@property
 	def is_unimodal(self) -> bool:
-		return len(self.branches) == 1
+		return self.num_branches == 1
 
 		# end
+
+	@property
+	def is_multimodal(self) -> bool:
+		return self.num_branches > 1
+
+		# end
+
+	#	----------------------------------------------------------------	#
+	#	Proprietà SOLO per modelli unimodali.
 
 	@property
 	def branch(self) -> BranchConfig:
 		""" Proprietà di convenienza utile per lavorare esplicitamente con il caso unimodale. """
 		if self.is_multimodal:
-			raise AttributeError("Questo attributo è disponibile esclusivamente per i modelli unimodali.")
+			raise AttributeError(
+				"Errore nella lettura di 'branch'. \n"
+				"Questo attributo è disponibile esclusivamente per i modelli unimodali."
+			)
 
 		return self.branches[0]
 
@@ -1436,6 +1454,23 @@ class ModelConfig:
 			)
 
 		return self.branch.input_kind
+
+		# end
+
+	#	----------------------------------------------------------------	#
+	#	Proprietà sulla struttura del modello.
+
+	@property
+	def input_kinds(self) -> tuple[str, ...]:
+		"""Tipologie di input richieste dal modello, senza duplicati e in ordine di apparizione."""
+
+		input_kinds_list = [branch.input_kind for branch in self.branches]
+
+		# La costruzione delle rappresentazioni grezze in traffic_dataset.py avviene una sola volta per tipologia, prima della diramazione verso i preprocessing specifici dei branch. Questa proprietà risponde alla domanda "quali rappresentazioni grezze deve costruire il framework?"
+		# L'utilizzo di dict.fromkeys() permette di mantenere l'ordine di inserimento, consentendo una migliore stabilità e riproducibilità tra esecuzioni diverse.
+		input_kinds_set = dict.fromkeys(input_kinds_list)
+
+		return tuple(input_kinds_set)
 
 		# end
 
@@ -1454,11 +1489,33 @@ class ModelConfig:
 		# end
 
 	@property
-	def is_quantum(self) -> bool:
+	def uses_quantum(self) -> bool:
 		""" Indica se almeno un branch del modello utilizza l'elaborazione quantistica. """
 		return any(b.is_quantum for b in self.branches)
 
 		# end
+	
+	@property
+	def has_pretraining(self) -> bool:
+		"""Indica se è previsto il pre-training dei branch."""
+		return self.is_multimodal and any(
+			branch.fit is not None
+			for branch in self.branches
+		)
+
+		# end
+
+	@property
+	def has_fine_tuning(self) -> bool:
+		"""Indica se è prevista la fase di fine-tuning."""
+		return (
+			self.fusion is not None
+			and self.fusion.fine_tuning is not None
+		)
+
+		# end
+
+	#	----------------------------------------------------------------	#
 
 	def __post_init__(self) -> None:
 		if not isinstance(self.branches, tuple) or not self.branches or not all(isinstance(b, BranchConfig) for b in self.branches):
@@ -1503,6 +1560,20 @@ class ModelConfig:
 				raise ValueError(
 					"Errore nell'istanziazione di ModelConfig: \n"
 					"La sezione 'fusion' deve essere un oggetto FusionConfig."
+				)
+
+			# Pre-training sui branch: disabilitato
+			pretrained_branches = [
+				branch.name
+				for branch in self.branches
+				if branch.fit is not None
+			]
+
+			if pretrained_branches:
+				raise NotImplementedError(
+					"Pre-training dei singoli branch non ancora supportato. \n"
+					"Per i modelli multimodali, il campo 'fit' di ciascun branch deve essere None. \n"
+					f"Ricevuto FitConfig su: {pretrained_branches}"
 				)
 
 		# end
@@ -2249,7 +2320,11 @@ class SessionConfig:
 
 					if fusion_dict is None:
 						fusion = None
-					elif isinstance(fusion_dict, dict):
+
+					else:
+						if not isinstance(fusion_dict, dict):
+							raise ValueError("La sezione 'model.fusion' deve essere un oggetto JSON o null.")
+
 						if "fine_tuning" not in fusion_dict:
 							raise ValueError("Chiave mancante nella sezione 'model.fusion': ['fine_tuning']")
 
@@ -2266,8 +2341,6 @@ class SessionConfig:
 							{**fusion_overrides, "fine_tuning": fine_tuning},
 							"model.fusion",
 						)
-					else:
-						raise ValueError("La sezione 'model.fusion' deve essere un oggetto JSON o null.")
 
 				else:
 
@@ -2348,7 +2421,12 @@ class SessionConfig:
 
 	@property
 	def fit(self) -> FitConfig:
-		""" Semplifica l'accesso alla configurazione dei parametri di addestramento. """
+		""" Restituisce la configurazione della fase principale di addestramento:
+		- Per modelli unimodali: addestramento del singolo branch.
+		- Per modelli multimodali: addestramento congiunto.
+		NOTA: Non include il pre-training dei branch né il fine-tuning della fusione.
+		"""
+
 		if self.model.is_unimodal:
 			return self.model.branch.fit
 

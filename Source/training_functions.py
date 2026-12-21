@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, f1_score
 
-from Source.configuration import SessionConfig
+from Source.configuration import FitConfig
 from Source.utils import \
     parse_seconds, \
     atomic_write, \
@@ -605,7 +605,7 @@ def train_model(
         train_loader, val_loader,
         optimizer, lr_sched, criterion,
         fold_model_path: str,
-        sc: SessionConfig,
+        fit: FitConfig
     ) -> tuple[torch.nn.Module, pd.DataFrame, int | None, float | None, bool]:
     """Addestra il modello per un numero specificato di epoche. Si può interrompere anticipatamente l'addestramento con Ctrl+C scartando l'epoca incompleta.
 
@@ -623,7 +623,7 @@ def train_model(
         lr_sched: Il scheduler del learning rate.
         criterion: La funzione di loss.
         fold_model_path (str): Il percorso dove viene salvato il modello aggiornato.
-        sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+        fit (FitConfig): Configurazione dei parametri di addestramento.
     
     Returns:
         tuple: il modello addestrato, il DataFrame contenente lo storico dell'addestramento, l'epoca e il punteggio del checkpoint (o None se nessuna epoca è stata completata), e il valore del flag di interruzione.
@@ -640,7 +640,7 @@ def train_model(
     ])
 
     # Inizializza le variabili per il monitoraggio della metrica di valutazione selezionata.
-    minimize = sc.fit.training.monitored_metric == "val_loss"
+    minimize = fit.training.monitored_metric == "val_loss"
     best_score = float('inf') if minimize else -float('inf')
     best_epoch = None
     patience_counter = 0
@@ -652,7 +652,7 @@ def train_model(
     #	Avvio del loop di addestramento.
 
     with FoldInterrupt() as stop:
-        for epoch in range(1, sc.fit.training.epochs +1):
+        for epoch in range(1, fit.training.epochs +1):
 
             synchronize_device(device)
 
@@ -663,7 +663,7 @@ def train_model(
 
                 stop.check()
 
-                print(f"\nEpoch {epoch}/{sc.fit.training.epochs}")
+                print(f"\nEpoch {epoch}/{fit.training.epochs}")
 
                 #	####################################################	#
                 #   Calcola le metriche di addestramento per Train/Val.
@@ -723,19 +723,19 @@ def train_model(
             #   Salvataggio del checkpoint in caso di miglioramento.
 
             # Calcola il punteggio corrente in base alla metrica monitorata.
-            current_score = metrics[sc.fit.training.monitored_metric]
+            current_score = metrics[fit.training.monitored_metric]
 
             # Verifica se il punteggio corrente rappresenta un miglioramento rispetto al miglior punteggio precedente.
             if best_epoch is None:
                 improved = True
             elif minimize:
-                improved = current_score < (best_score - sc.fit.training.min_delta)
+                improved = current_score < (best_score - fit.training.min_delta)
             else:
-                improved = current_score > (best_score + sc.fit.training.min_delta)
+                improved = current_score > (best_score + fit.training.min_delta)
 
             if improved:
                 print(
-                    f"  -> '{sc.fit.training.monitored_metric}' improved. \n"
+                    f"  -> '{fit.training.monitored_metric}' improved. \n"
                     f"     Model saved in {fold_model_path}."
                 )
 
@@ -748,14 +748,14 @@ def train_model(
                 best_epoch = epoch
                 patience_counter = 0
 
-            elif sc.fit.training.early_stopping:
+            elif fit.training.early_stopping:
                 patience_counter += 1
-                print(f"  -> No improvement on '{sc.fit.training.monitored_metric}'.")
-                print(f"     Patience: {patience_counter} of {sc.fit.training.patience}")
+                print(f"  -> No improvement on '{fit.training.monitored_metric}'.")
+                print(f"     Patience: {patience_counter} of {fit.training.patience}")
 
             else:
                 print(
-                    f"  -> No improvement on '{sc.fit.training.monitored_metric}'. \n" 
+                    f"  -> No improvement on '{fit.training.monitored_metric}'. \n" 
                     f"     Early stopping is disabled."
                 )
 
@@ -789,7 +789,7 @@ def train_model(
                 break
 
             # Se il contatore di patience raggiunge il limite si interrompe il training.
-            if sc.fit.training.early_stopping and patience_counter >= sc.fit.training.patience:
+            if fit.training.early_stopping and patience_counter >= fit.training.patience:
                 print("\nInterruzione dell'addestramento per early stopping.")
                 break
 
