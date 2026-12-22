@@ -11,7 +11,7 @@
 	Nota: la costruzione dei batch è affidata al DataLoader, mentre il trasferimento dei tensori sui dispositivi di esecuzione resta a carico dei cicli di addestramento e valutazione.
 """
 
-#   ########################################################################    #
+#	########################################################################	#
 #	Librerie
 
 import torch
@@ -27,7 +27,7 @@ from sklearn.model_selection import train_test_split
 from sklearn.model_selection import StratifiedKFold
 from torch.utils.data import Dataset, DataLoader
 
-from Source.configuration import SessionConfig, RuntimeConfig
+from Source.configuration import SessionConfig, RuntimeConfig, PreprocessingConfig
 from Source.utils import \
 	atomic_dump_json, \
 	atomic_write, \
@@ -35,7 +35,107 @@ from Source.utils import \
 	check_positive_int, \
 	custom_tqdm
 
-#   ########################################################################    #
+#	########################################################################	#
+#	Funzioni di utilità
+
+def _build_cache_paths(sc: SessionConfig, rc: RuntimeConfig) -> tuple[Path, Path, Path, Path]:
+	"""Costruisce i percorsi per la sorgente originale e per la cache condivisa.
+
+	Struttura della cache:
+	Dataset/cache/(rel_path)/(nome_originale)[_mindur<v>][_minpack<v>][_mindim<v>]/
+		├── metadata.csv
+		├── packets.npz
+		└── histograms_mtu<mtu>_bin<bin_size>.npz
+	
+	Args:
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Raises:
+		TypeError: Se 'sc' o 'rc' non sono istanze di SessionConfig e RuntimeConfig.
+		ValueError: Se 'rc.launch.dataset' è vuoto, non punta a un file '.pickle', oppure non si trova dentro 'Dataset/originals'.
+
+	Returns:
+		tuple
+
+	"""
+
+	#	----------------------------------------------------------------	#
+	#	Inizializzazione e validazione dei parametri.
+
+	if not isinstance(sc, SessionConfig):
+		raise TypeError(
+			"Errore nella costruzione dei percorsi di cache: \n"
+			f"Atteso 'SessionConfig', ricevuto '{type(sc).__name__}'."
+		)
+
+	if not isinstance(rc, RuntimeConfig):
+		raise TypeError(
+			"Errore nella costruzione dei percorsi di cache: \n"
+			f"Atteso 'RuntimeConfig', ricevuto '{type(rc).__name__}'."
+		)
+
+	pickle_path = Path(rc.launch.dataset)
+	if pickle_path.suffix != ".pickle":
+		raise ValueError(
+			"Errore nella costruzione dei percorsi di cache: \n"
+			f"Atteso un file '.pickle', ricevuto: '{pickle_path}'."
+		)
+
+	#	----------------------------------------------------------------	#
+	#	Costruzione della struttura della cache.
+
+	originals_dir = Path("Dataset") / "originals"
+
+	# Ricava la sotto-cartella relativa rispetto a Dataset/originals (es. 2019/app).
+	try:
+		rel_parent = pickle_path.parent.relative_to(originals_dir)
+	except ValueError as error:
+		raise ValueError(
+			"Errore nella costruzione dei percorsi di cache: \n"
+			f"Il dataset '{pickle_path}' deve trovarsi all'interno di '{originals_dir}'."
+		) from error
+
+	# Nome originale del file senza estensione '.pickle'.
+	dataset_name = pickle_path.stem
+	if not dataset_name:
+		raise ValueError(
+			"Errore nella costruzione dei percorsi di cache: \n"
+			f"Impossibile determinare il nome del dataset da '{pickle_path}'."
+		)
+
+	#	----------------------------------------------------------------	#
+	#	Calcolo dei filtri attivi in ordine deterministico.
+
+	filters = sc.traffic.filters
+	tokens = [dataset_name]
+
+	if filters.min_duration is not None:
+		tokens.append(f"mindur{filters.min_duration}")
+	if filters.min_packets is not None:
+		tokens.append(f"minpack{filters.min_packets}")
+	if filters.min_dim is not None:
+		tokens.append(f"mindim{filters.min_dim}")
+
+	cache_dir = Path("Dataset") / "cache"
+	cache_dir = cache_dir / rel_parent / "_".join(tokens)
+
+	#	----------------------------------------------------------------	#
+	#	Ritorno dei percorsi.
+
+	meta_path = cache_dir / "metadata.csv"
+	packets_path = cache_dir / "packets.npz"
+	histograms_path = cache_dir / (
+		f"histograms"
+		f"_mtu{sc.traffic.mtu}"
+		f"_bin{sc.traffic.bin_size}.npz"
+	)
+
+	return pickle_path, meta_path, packets_path, histograms_path
+
+	# end
+
+#	########################################################################	#
 #	Funzioni di analisi e conversione del traffico di rete mobile
 
 def remove_padding(flow: np.ndarray) -> np.ndarray:
@@ -95,7 +195,7 @@ def flow_debug(
 		did = flow_metadata['DatasetID'].values[0]
 		flow = histograms[did][0]
 
-		#   ########################################################    #
+		#	########################################################	#
 		#	Stampa di shape e metadati del flusso
 
 		print(f"\n[DEBUG] Elaborazione del flusso n.{fid}")
@@ -103,7 +203,7 @@ def flow_debug(
 		print(f"\nShape: {histograms[did].shape}")
 		print(f"Metadata:\n{flow_metadata.to_string(index=False)}")
 
-		#   ########################################################    #
+		#	########################################################	#
 		#	Stampa degli elementi non nulli
 		#	Mostra le coordinate (riga, colonna) e il valore corrispondente.
 
@@ -115,7 +215,7 @@ def flow_debug(
 			print(f"[{r},{c}] = {v:.8f}", end=" | ")
 		print()
 
-		#   ########################################################    #
+		#	########################################################	#
 		#	Stampa delle statistiche di base
 
 		print(f"\nMin: {np.min(histograms[did]):.8f}")
@@ -131,10 +231,11 @@ def flow_debug(
 def mirage_pickle_converter(
 		sc: SessionConfig,
 		rc: RuntimeConfig,
-	) -> tuple[np.ndarray, pd.DataFrame]:
+		build_packets: bool = True,
+		build_histograms: bool = True,
+	) -> tuple[dict[str, np.ndarray], pd.DataFrame]:
 	
-	""" Converte un file .pickle di traffico di rete in un dataset
-	adatto all'architettura FlowPic, da utilizzare come input alla CNN.
+	""" Converte un file .pickle di traffico di rete nelle rappresentazioni grezze richieste dalla sessione (sequenze di pacchetti e/o istogrammi 2D FlowPic), applicando un'unica fase di filtraggio condivisa sull'intera popolazione di flussi.
 
 	## Formato atteso del file .pickle
 	-   PRIMA SCANSIONE
@@ -149,29 +250,33 @@ def mirage_pickle_converter(
 
 	## Features per pacchetto
 	- DIR                       : Direzione del pacchetto (0.0 = upstream, 1.0 = downstream).
-	- PL (Packet Length)        : Dimensione del payload IP in byte
+	- PL (Packet Length)        : Dimensione del payload IP in byte.
 	- WIN (TCP Window Size)     : Dimensione finestra TCP (0.0 per UDP).
 	- IAT (Inter-Arrival Time)  : Tempo tra pacchetti consecutivi in microsecondi.
 
 	Args:
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+		build_packets (bool, optional): Se True, costruisce e include nel dizionario restituito la rappresentazione 'packets' dei flussi validi. Defaults to True.
+		build_histograms (bool, optional): Se True, costruisce e include nel dizionario restituito la rappresentazione 'histograms' (istogrammi 2D FlowPic) dei flussi validi. Defaults to True.
 
 	Returns:
-		numpy.ndarray: Array di shape (N, 1, D, D) contenente gli istogrammi 2D delle sessioni di traffico, dove N è il numero di finestre temporali valide e D è la dimensione dell'istogramma, calcolata in base ai parametri MTU e BIN_SIZE. Restituisce un array vuoto di shape (0, 1, D, D) se nessuna finestra valida viene trovata nel file. \n
-
-		**pd.DataFrame** \n
-		DataFrame contenente i metadati dei flussi validi, con le colonne "FlowID", "DatasetID", "Label".
+		tuple[dict[str, np.ndarray], pd.DataFrame]:
+			- **raw_inputs (dict[str, np.ndarray])**: Dizionario indicizzato per 'input_kind' contenente le sole rappresentazioni richieste:
+				- `'packets'`: array float32 di shape (N, T, 4) (oppure (0, 0, 0) se nessun flusso valido).
+				- `'histograms'`: array float32 di shape (N, 1, D, D), dove D = MTU // BIN_SIZE (oppure (0, 1, D, D) se nessun flusso valido).
+			- **metadata (pd.DataFrame)**: DataFrame contenente i metadati dei flussi validi, con le colonne `"FlowID"`, `"DatasetID"`, `"Label"`, `"RealPackets"`.
 	"""
 
-	#   ####################################################################    #
-	#   INIZIALIZZAZIONE
+	#	####################################################################	#
+	#	INIZIALIZZAZIONE
 
-	file_path = Path(f"{rc.launch.dataset}.pickle")
 	if rc.flags.debug:
-		print(f"[DEBUG] Inizio conversione del file: {file_path}")
+		print(f"[DEBUG] Inizio conversione del file: {rc.launch.dataset}")
 
-	dataset = []
+	raw_inputs = {}
+	packets_dataset = []
+	histograms_dataset = []
 
 	flow_ids = []
 	dataset_ids = []
@@ -216,10 +321,10 @@ def mirage_pickle_converter(
 		print(f"MIN_DURATION: {min_duration}" if min_duration is not None else "")
 		print("\n")
 
-	#   ####################################################################    #
-	#   LETTURA DEL FILE PICKLE
+	#	####################################################################	#
+	#	LETTURA DEL FILE PICKLE
 
-	with open(f"Dataset/{file_path}", 'rb') as file:
+	with open(f"{rc.launch.dataset}", 'rb') as file:
 
 		# Il file pickle di un dataset Mirage contiene due oggetti serializzati:
 		# 1. Una lista di array NumPy, dove ogni array rappresenta un flusso di traffico.
@@ -228,8 +333,8 @@ def mirage_pickle_converter(
 		x_raw = pickle.load(file)
 		y_raw = np.array(pickle.load(file))
 
-		#   ################################################################    #
-		#   Recupero dei biflussi selezionati.
+		#	################################################################	#
+		#	Recupero dei biflussi selezionati.
 
 		if rc.launch.flows_to_inspect is not None:
 			iterable = (
@@ -245,8 +350,8 @@ def mirage_pickle_converter(
 			)
 			total = len(x_raw)
 
-		#   ################################################################    #
-		#   Definizione della barra di avanzamento con tqdm.
+		#	################################################################	#
+		#	Definizione della barra di avanzamento con tqdm.
 
 		progress = custom_tqdm(
 			iterable,
@@ -258,21 +363,21 @@ def mirage_pickle_converter(
 			disable = rc.flags.debug_cycle,
 		)
 
-		#   ################################################################    #
-		#   Inizio del ciclo di elaborazione dei flussi.
+		#	################################################################	#
+		#	Inizio del ciclo di elaborazione dei flussi.
 
 		for (i, flow, label) in progress:
 
-			#   ############################################################    #
-			#   Stampa un messaggio di debug all'inizio per monitorare l'avanzamento.
+			#	############################################################	#
+			#	Stampa un messaggio di debug all'inizio per monitorare l'avanzamento.
 
 			if rc.flags.debug_cycle:
 				print(f"[DEBUG] Elaborazione del flusso n.{i}")
 				print(f"[DEBUG] Etichetta: {label}")
 				print(f"[DEBUG] Numero di pacchetti nel flusso: {flow.shape[0]}\n")
 
-			#   ############################################################    #
-			#   Cancellazione dei pacchetti di padding
+			#	############################################################	#
+			#	Cancellazione dei pacchetti di padding
 
 			real_rows, padding_rows = remove_padding(flow)
 
@@ -283,8 +388,8 @@ def mirage_pickle_converter(
 					print(f"[DEBUG] Flusso n.{i} scartato: nessun pacchetto reale trovato.")
 				continue
 
-			#   ############################################################    #
-			#   Estrazione dei timestamp e delle dimensioni dei pacchetti
+			#	############################################################	#
+			#	Estrazione dei timestamp e delle dimensioni dei pacchetti
 
 			# Array dei timestamp di arrivo di ciascun pacchetto, espressi in millisecondi assoluti dall'inizio della cattura.
 			# Dato che i timestamp nel dataset grezzo sono in microsecondi, si divide per 1000.0 per ottenere i millisecondi.
@@ -298,8 +403,8 @@ def mirage_pickle_converter(
 				print(f"[DEBUG] Timestamp e dimensioni pacchetti:")
 				print(pd.DataFrame({'Size': sizes, 'Timestamp': ts}), "\n")
 
-			#   ############################################################    #
-			#   Applicazione di filtri di qualità.
+			#	############################################################	#
+			#	Applicazione di filtri di qualità.
 
 			if (
 				# I valori dei timestamp devono essere finiti.
@@ -337,57 +442,79 @@ def mirage_pickle_converter(
 						print(f"[DEBUG] Flusso n.{i} scartato per durata insufficiente ({filter_3:.4f} millisecondi).")
 					continue
 
-			#   ############################################################    #
-			#   Costruzione dell'istogramma 2D.
+			#	############################################################	#
+			#	Costruzione della rappresentazione 'packets', se richiesta.
 
-			# Aggiungi 'padding_rows' zeri all'inizio di ts e sizes.
-			if len(real_rows) + len(padding_rows) != len(flow):
-				ts = np.pad(ts, (len(padding_rows), 0), mode='constant', constant_values=0.0)
-				sizes = np.pad(sizes, (len(padding_rows), 0), mode='constant', constant_values=0.0)
+			if build_packets:
+				packets_dataset.append(np.asarray(flow, dtype=np.float32))
+
+			#	############################################################	#
+			#	Costruzione della rappresentazione 'histograms', se richiesta.
+
+			if build_histograms:
+				# Aggiungi 'padding_rows' zeri all'inizio di ts e sizes.
+				if len(real_rows) + len(padding_rows) != len(flow):
+					ts = np.pad(ts, (len(padding_rows), 0), mode='constant', constant_values=0.0)
+					sizes = np.pad(sizes, (len(padding_rows), 0), mode='constant', constant_values=0.0)
+
+					if rc.flags.debug_cycle:
+						print(f"[DEBUG] Flusso n.{i} contiene {len(real_rows)} pacchetti reali e {len(padding_rows)} pacchetti di padding.")
+						print(f"[DEBUG] sizes.shape = {sizes.shape}, ts.shape = {ts.shape}")
+					
+					# end if
 
 				if rc.flags.debug_cycle:
-					print(f"[DEBUG] Flusso n.{i} contiene {len(real_rows)} pacchetti reali e {len(padding_rows)} pacchetti di padding.")
-					print(f"[DEBUG] sizes.shape = {sizes.shape}, ts.shape = {ts.shape}")
-				
-				# end if
+					print(f"[DEBUG] Pacchetti reali del flusso n.{i}:")
+					print(pd.DataFrame(real_rows, columns=['DIR', 'PL', 'TCPWIN', 'IAT']), "\n")
 
-			if rc.flags.debug_cycle:
-				print(f"[DEBUG] Pacchetti reali del flusso n.{i}:")
-				print(pd.DataFrame(real_rows, columns=['DIR', 'PL', 'TCPWIN', 'IAT']), "\n")
+				hist = session_2d_histogram(
+					sizes, ts,
+					sc.traffic.mtu, sc.traffic.bin_size,
+					plot = rc.flags.debug_cycle,
+					title = f"Flusso n.{i} ({label})"
+				)
 
-			hist = session_2d_histogram(
-				sizes, ts,
-				sc.traffic.mtu, sc.traffic.bin_size,
-				plot = rc.flags.debug_cycle,
-				title = f"Flusso n.{i} ({label})"
-			)
+				histograms_dataset.append([hist])
 
-			#   ########################################################    #
-			#   Aggiunta dell'istogramma al dataset.
+			#	########################################################	#
+			#	Aggiunta dei metadati del flusso valido.
 
 			flow_ids.append(i)
 			dataset_ids.append(counter["valid"])
 			labels.append(label)
 			real_packets.append(len(real_rows))
 
-			dataset.append([hist])
 			counter["valid"] += 1
 
 			# end for (i, (flow, label))
 
 		# end open
 	
-	#   ####################################################################    #
-	#   RITORNO DEL DATASET e dei METADATI
+	#	####################################################################	#
+	#	RITORNO DEL DATASET e dei METADATI
 
 	debug_counter = pd.DataFrame(counter, index=["[DEBUG] Conteggio dei pacchetti"]).T
 	if debug_counter is not None and not debug_counter.empty:
-		assert debug_counter.sum().iloc[0] == total, \
-			"[ERROR] Il conteggio dei pacchetti non corrisponde al numero di flussi in input."
+		if debug_counter.sum().iloc[0] != total:
+			raise ValueError(
+				"[ERROR] "
+				"Il conteggio dei pacchetti non corrisponde al numero di flussi in input."
+			)
 
-	dim = sc.traffic.mtu // sc.traffic.bin_size
-	ret = (np.asarray(dataset, dtype=np.float32) if dataset
-		   else np.empty((0, 1, dim, dim), dtype=np.float32))
+	if build_packets:
+		raw_inputs["packets"] = (
+			np.asarray(packets_dataset, dtype=np.float32)
+			if packets_dataset
+			else np.empty((0, 0, 0), dtype=np.float32)
+		)
+
+	if build_histograms:
+		dim = sc.traffic.mtu // sc.traffic.bin_size
+		raw_inputs["histograms"] = (
+			np.asarray(histograms_dataset, dtype=np.float32)
+			if histograms_dataset
+			else np.empty((0, 1, dim, dim), dtype=np.float32)
+		)
 
 	metadata = pd.DataFrame({
 		"FlowID": flow_ids,
@@ -402,13 +529,15 @@ def mirage_pickle_converter(
 		print(debug_counter)
 		print(f"\n[DEBUG] Numero totale di flussi nel file: {len(x_raw)}")
 		print(f"[DEBUG] Percentuale di finestre temporali valide: {counter['valid']}/{len(x_raw)} = {counter['valid']/len(x_raw) * 100:.2f}%")
-		print(f"[DEBUG] Dimensione del dataset risultante: {ret.shape}")
+		for kind, arr in raw_inputs.items():
+			print(f"[DEBUG] Dimensione della rappresentazione '{kind}': {arr.shape}")
 
-		flow_debug(ret, metadata, rc)
+		if "histograms" in raw_inputs:
+			flow_debug(raw_inputs["histograms"], metadata, rc)
 
 		# end if
 
-	return ret, metadata
+	return raw_inputs, metadata
 
 	# end
 
@@ -439,8 +568,8 @@ def session_2d_histogram(
 		numpy.ndarray: Matrice 2D di shape (D, D) e dtype float32. La dimensione D è calcolata in base ai parametri MTU e BIN_SIZE.
 	"""
 
-	#   ####################################################################    #
-	#   Inizializzazione e controllo di validità degli argomenti.
+	#	####################################################################	#
+	#	Inizializzazione e controllo di validità degli argomenti.
 
 	sizes = np.asarray(sizes, np.float32)
 	ts = np.asarray(ts, np.float32)
@@ -469,8 +598,8 @@ def session_2d_histogram(
 			"Trovati valori al di fuori dell'intervallo [0, MTU]."
 		)
 
-	#   ####################################################################    #
-	#   Costruzione del FlowPic (istogramma 2D dei pacchetti).
+	#	####################################################################	#
+	#	Costruzione del FlowPic (istogramma 2D dei pacchetti).
 	
 	duration = ts[-1] - ts[0]
 	ts_norm = np.zeros_like(ts) if duration == 0 else (ts - ts[0]) / duration * mtu
@@ -491,15 +620,15 @@ def session_2d_histogram(
 		bins=(edges, edges),
 	)
 
-	#   ####################################################################    #
-	#   Normalizzazione rispetto al numero di pacchetti.
-	#   Normalizza l'istogramma in modo che la somma di tutti i pixel sia 1.
+	#	####################################################################	#
+	#	Normalizzazione rispetto al numero di pacchetti.
+	#	Normalizza l'istogramma in modo che la somma di tutti i pixel sia 1.
 
 	if H.sum() > 0:
 		H = H / H.sum()
 
-	#   ####################################################################    #
-	#   Visualizzazione opzionale dell'istogramma.
+	#	####################################################################	#
+	#	Visualizzazione opzionale dell'istogramma.
 
 	if plot:
 
@@ -531,8 +660,8 @@ def session_2d_histogram(
 
 		plt.show()
 
-	#   ####################################################################    #
-	#   Ritorno della matrice 2D normalizzata.
+	#	####################################################################	#
+	#	Ritorno della matrice 2D normalizzata.
 
 	# Converte i conteggi in numeri a virgola mobile a 32 bit per ridurre
 	# l'uso di memoria, dato che i valori sono normalizzati tra 0 e 1.
@@ -544,58 +673,60 @@ def session_2d_histogram(
 #	Funzioni di caricamento, suddivisione ed elaborazione dei dati
 
 def split_dataset(
-		features, labels,
+		labels,
 		sc: SessionConfig,
 		rc: RuntimeConfig
 	) -> list:
-	"""Suddivide il dataset in folds per la K-fold cross-validation.
+	"""Suddivide gli indici del dataset in folds per la K-fold cross-validation
+	o per un singolo holdout stratificato.
 
 	Args:
-		features (array-like): Array contenente i dati grezzi del dataset.
-		labels (array-like): Array contenente le etichette codificate del dataset.
+		labels (np.ndarray): Vettore 1D delle etichette codificate della popolazione globale.
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Returns:
-		list: Una lista contenente le suddivisioni del dataset in folds.
+		list: Lista di tuple `(non_test_indices, test_indices)` condivise tra tutti i branch.
 	"""
 
 	#	################################################################	#
-	#	Verifica dei parametri
+	#	Inizializzazione e validazione.
 
-	if sc.kfold.test_folds > len(features):
+	labels = np.asarray(labels)
+	n_samples = len(labels)
+
+	if sc.kfold.test_folds > n_samples:
 		raise ValueError("Il numero di folds non può superare il numero di campioni nel dataset!")
 
+	all_indices = np.arange(n_samples)
+
 	#	################################################################	#
-	#	CASO SPECIALE: fold unico.
+	#	CASO SPECIALE: fold unico (holdout).
 
 	# Nel caso in cui si vuole una singola iterazione, si restituisce l'intero dataset come unico fold. Si effettua comunque la separazione in una porzione temporanea e una porzione dedicata al Test.
+	# Il parametro 'sc.kfold.test_ratio' è sicuramente valorizzato grazie a un controllo in CrossValidationConfig.
 	if sc.kfold.test_folds == 1:
-
-		if sc.kfold.test_ratio is None:
-			raise ValueError("La dimensione del test set deve essere specificata quando si utilizza un unico fold.")
-
-		train_indices, test_indices = train_test_split(
-			np.arange(len(features)),
-			test_size=sc.kfold.test_ratio,
-			stratify=labels,
-			random_state=rc.launch.random_seed
+		non_test_indices, test_indices = train_test_split(
+			all_indices,
+			test_size= sc.kfold.test_ratio,
+			stratify= labels,
+			random_state= rc.launch.random_seed
 		)
 
-		folds = [(train_indices, test_indices)]
+		folds = [(non_test_indices, test_indices)]
 
 	#	################################################################	#
-	#	Suddivisione del dataset in folds.
+	#	Suddivisione stratificata in K folds (cross-validation).
 
 	else:
 
 		skf = StratifiedKFold(
-			n_splits = sc.kfold.test_folds,
-			shuffle = True,
-			random_state = rc.launch.random_seed
+			n_splits= sc.kfold.test_folds,
+			shuffle= True,
+			random_state= rc.launch.random_seed
 		)
 
-		folds = list(skf.split(features, labels))
+		folds = list(skf.split(all_indices, labels))
 
 	#	################################################################	#
 	#	Verifica e ritorno dei folds generati.
@@ -630,13 +761,13 @@ def split_train_val(
 	"""Suddivide il dataset temporaneo per il training in Train e Validation in base ai parametri della sessione corrente.
 
 	Args:
-		x_temp (np.ndarray): Array contenente gli indici di training temporanei.
-		y_temp (np.ndarray): Array contenente le etichette codificate corrispondenti agli indici di training temporanei.
+		x_temp (np.ndarray): Array 1D contenente gli indici interi del dataset globale.
+		y_temp (np.ndarray): Array 1D contenente le etichette codificate corrispondenti agli indici in 'x_temp'.
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Returns:
-		tuple: Una tupla contenente gli indici di training e validation suddivisi.
+		tuple[np.ndarray, np.ndarray]: Una tupla contenente gli indici di training e validation condivisa da tutti i branch per il fold corrente.
 	"""
 
 	#	################################################################	#
@@ -657,58 +788,49 @@ def split_train_val(
 
 	# end
 
-def extract_subset(X_raw, y_encoded, metadata, indices):
-	"""Estrae feature, etichette e metadati per gli indici specificati."""
-
-	return (
-		X_raw[indices],
-		y_encoded[indices],
-		metadata.iloc[indices].copy().reset_index(drop=True)
-	)
-
-	# end
-
 def build_scaler(
-		X_train: np.ndarray, lengths_train: np.ndarray,
+		X_train: np.ndarray, lengths_train: np.ndarray | None,
 		fold_scaler_path: Path,
-		save_path: Path,
-		sc: SessionConfig,
+		save_path: Path | None,
+		preprocessing: PreprocessingConfig,
 		rc: RuntimeConfig
 	):
-	"""Costruisce e restituisce lo scaler per il training set.
+	"""Costruisce (o recupera dal checkpoint) lo scaler per un singolo branch sul fold corrente.
 
 	Args:
-		X_train (np.ndarray): Array contenente i dati del training set.
-		lengths_train (np.ndarray): Array contenente le lunghezze valide per ciascun campione del training set.
-		fold_scaler_path (Path): Percorso del file in cui salvare o caricare lo scaler.
-		save_path (Path): Percorso del file in cui salvare lo scaler.
-		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		X_train (np.ndarray): Array dei campioni di training per la rappresentazione del branch.
+		lengths_train (np.ndarray | None): Lunghezze valide per ciascun campione di training (None per 'histograms').
+		fold_scaler_path (Path): Percorso dello scaler del branch nel fold corrente (es. fold0/scaler_<branch>.pkl).
+		save_path (Path | None): Percorso in cui salvare lo scaler se rigenerato in modalità valutazione.
+		preprocessing (PreprocessingConfig): Configurazione di preprocessing specifica del branch.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Raises:
-		FileNotFoundError: Se il file dello scaler non è disponibile in modalità di valutazione.
 		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata.
 		ValueError: Se lo scaler caricato non è compatibile con il numero di feature del training set.
 	
 	Returns:
-		Scaler adattato sui dati del training set.
+		Scaler adattato sui dati di training del branch.
 	"""
 
+	#	----------------------------------------------------------------	#
+	#	Inizializzazione e validazione.
+
 	n_features = X_train.shape[-1]
+	scaler = None
 
 	check_minmax = lambda scaler: \
-		sc.preprocessing.strategy == "MinMax" and \
+		preprocessing.strategy == "MinMax" and \
 		not isinstance(scaler, MinMaxScaler)
 
 	check_log1p = lambda scaler: \
-		sc.preprocessing.strategy == "Log1p" and \
-		not isinstance(scaler, FunctionTransformer) and \
-		scaler.func is not np.log1p
-
-	scaler = None
+		preprocessing.strategy == "Log1p" and (
+			not isinstance(scaler, FunctionTransformer) or
+			scaler.func is not np.log1p
+		)
 
 	#	################################################################	#
-	#	Per la modalità di valutazione (con scaler disponibile):
+	#	CASO SPECIALE per la modalità di valutazione:
 	#	Prova a recuperare lo scaler dal checkpoint.
 
 	if not rc.launch.exec_mode_train:
@@ -718,9 +840,16 @@ def build_scaler(
 				scaler = pickle.load(stream)
 
 			if check_minmax(scaler):
-				raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax.")
+				raise ValueError(
+					"Errore nel caricamento dello scaler: \n"
+					"Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax."
+				)
+
 			if check_log1p(scaler):
-				raise ValueError("Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p.")
+				raise ValueError(
+					"Errore nel caricamento dello scaler: \n"
+					"Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p."
+				)
 
 			if getattr(scaler, "n_features_in_", None) != n_features:
 				raise ValueError(
@@ -736,22 +865,20 @@ def build_scaler(
 			)
 
 	#	################################################################	#
-	#	Per la modalità di addestramento (o valutazione senza scaler disponibile):
+	#	Per la modalità di addestramento (o fallback in valutazione se assente):
 	#	Crea e adatta lo scaler sui dati del training set corrente.
 
 	if scaler is None:
-		if sc.preprocessing.strategy == "MinMax":
+
+		# I possibili valori per 'preprocessing.strategy' sono già controllati in PreprocessingConfig.
+		if preprocessing.strategy == "MinMax":
 			scaler = MinMaxScaler(feature_range=(0, 1))
 
-		if sc.preprocessing.strategy == "Log1p":
+		elif preprocessing.strategy == "Log1p":
 			# Esalta i bin con pochi pacchetti rispetto ai burst dominanti.
 			scaler = FunctionTransformer(func=np.log1p, validate=True)
 
-		else:
-			# Controllo già eseguito in configuration.py
-			pass
-
-		if lengths_train is not None and sc.preprocessing.apply_length_mask:
+		if lengths_train is not None and preprocessing.apply_length_mask:
 			valid_train = np.arange(X_train.shape[1])[None, :] < lengths_train[:, None]
 			fit_data = X_train[valid_train]
 		else:
@@ -774,7 +901,52 @@ def build_scaler(
 
 	# end
 
-#   ########################################################################    #
+def apply_data_preprocessing(
+		features: np.ndarray,
+		scaler,
+		lengths: np.ndarray | None,
+		preprocessing: PreprocessingConfig,
+	) -> np.ndarray:
+	"""Applica lo scaler e l'eventuale mascheramento delle lunghezze ai dati di un branch.
+
+	Args:
+		features (np.ndarray): Array dei campioni del branch (3D per 'packets', 4D per 'histograms').
+		scaler: Oggetto scaler adattato sui dati di training del branch.
+		lengths (np.ndarray | None): Lunghezze valide per ciascun campione (None per 'histograms').
+		preprocessing (PreprocessingConfig): Configurazione di preprocessing specifica del branch.
+
+	Returns:
+		np.ndarray: Array float32 preprocessato, con la stessa forma dell'input.
+	"""
+
+	#	----------------------------------------------------------------	#
+	#	Trasformazione tramite lo scaler del branch.
+
+	# Recupera l'altezza e la larghezza dell'input del modello.
+	X_shape = features.shape
+	height = X_shape[1]
+	width = X_shape[-1]
+
+	X_proc = features.astype(np.float32, copy=True)
+	X_proc = X_proc.reshape(-1, width)
+	X_proc = scaler.transform(X_proc)
+	X_proc = X_proc.reshape(X_shape)
+
+	#	----------------------------------------------------------------	#
+	#	Mascheramento del padding (solo per sequenze con lengths e mask attiva).
+
+	if lengths is not None and preprocessing.apply_length_mask:
+		valid = np.arange(height)[None, :] < lengths[:, None]
+		X_proc[~valid] = 0.0
+
+	#	----------------------------------------------------------------	#
+	#	Ritorno del dataset.
+
+	return X_proc.astype(np.float32, copy=False)
+
+	# end
+
+#	########################################################################	#
 #	Dataset per la gestione del traffico di rete mobile.
 
 class TrafficDataset(Dataset):
@@ -805,7 +977,7 @@ class TrafficDataset(Dataset):
 			transform=None,
 		):
 
-		#   ############################################################    #
+		#	############################################################	#
 		#	Verifica degli input.
 		#	I dati devono essere già validati e preprocessati dal chiamante.
 
@@ -868,7 +1040,7 @@ class TrafficDataset(Dataset):
 		self.num_classes = num_classes
 		self.transform = transform
 
-		#   ############################################################    #
+		#	############################################################	#
 		#	Normalizza la disposizione in memoria e converte in tensori CPU.
 
 		self.X = torch.as_tensor(
@@ -916,218 +1088,340 @@ class TrafficDataset(Dataset):
 
 	# end class
 
-#   ########################################################################    #
+class MultimodalTrafficDataset(Dataset):
+	"""Dataset multimodale di traffico mobile con tensori memorizzati in CPU.
+
+	Aggrega gli input già validati e preprocessati di più branch indicizzati per `branch.name`, garantendo che ogni indice `idx` restituisca le diverse rappresentazioni dello stesso campione insieme all'etichetta condivisa.
+
+	Per compatibilità con il `default_collate` di PyTorch, `__getitem__` restituisce:
+	- `(inputs_dict, y)` se nessun branch utilizza `lengths`;
+	- `(inputs_dict, y, lengths_dict)` se almeno un branch utilizza `lengths`, includendo in `lengths_dict` solo i branch con lunghezze valorizzate.
+	"""
+
+	def __init__(
+			self,
+			inputs_by_branch: dict[str, np.ndarray],
+			y_raw: np.ndarray,
+			metadata: pd.DataFrame,
+			lengths_by_branch: dict[str, np.ndarray | None],
+			num_classes: int,
+			dtype: torch.dtype,
+		):
+
+		#	----------------------------------------------------------------	#
+		#	Validazione degli input condivisi.
+
+		if not isinstance(inputs_by_branch, dict) or not inputs_by_branch:
+			raise TypeError("'inputs_by_branch' deve essere un dizionario non vuoto.")
+
+		if not isinstance(y_raw, np.ndarray) \
+			or y_raw.ndim != 1 \
+			or not np.issubdtype(y_raw.dtype, np.integer):
+			raise TypeError(
+				"Errore nel caricamento del vettore delle etichette: \n"
+				f"Atteso: vettore 1D di interi. "
+				f"Ricevuto: shape {getattr(y_raw, 'shape', None)}, dtype {getattr(y_raw, 'dtype', None)}"
+			)
+
+		if not isinstance(metadata, pd.DataFrame):
+			raise TypeError("La tabella dei metadati deve essere un DataFrame.")
+
+		if len(y_raw) != len(metadata):
+			raise ValueError(
+				"Etichette e metadati devono avere lo stesso numero di campioni. "
+				f"Ricevuto: len(y_raw)={len(y_raw)}, len(metadata)={len(metadata)}"
+			)
+
+		if dtype not in (torch.float32, torch.float64):
+			raise TypeError(
+				"Il tipo di dato deve essere torch.float32 o torch.float64. \n"
+				f"Ricevuto: {dtype}"
+			)
+
+		if not isinstance(lengths_by_branch, dict):
+			raise TypeError("'lengths_by_branch' deve essere un dizionario.")
+
+		n_samples = len(y_raw)
+
+		#	----------------------------------------------------------------	#
+		#	Validazione e conversione su CPU per ciascun branch.
+
+		self.inputs = {}
+		self.lengths = {}
+
+		for branch_name, X_branch in inputs_by_branch.items():
+			if not isinstance(X_branch, np.ndarray):
+				raise TypeError(f"Input del branch '{branch_name}' deve essere un array NumPy.")
+
+			if X_branch.ndim < 2 or not np.issubdtype(X_branch.dtype, np.floating):
+				raise TypeError(
+					f"Input del branch '{branch_name}' non valido: \n"
+					f"Atteso: array con ndim >= 2 e valori float. "
+					f"Ricevuto: shape {X_branch.shape}, dtype {X_branch.dtype}"
+				)
+
+			if len(X_branch) != n_samples:
+				raise ValueError(
+					f"Input del branch '{branch_name}' disallineato: "
+					f"len(X)={len(X_branch)}, len(y)={n_samples}"
+				)
+
+			self.inputs[branch_name] = torch.as_tensor(
+				np.ascontiguousarray(X_branch),
+				dtype=dtype,
+				device="cpu",
+			)
+
+			branch_lengths = lengths_by_branch.get(branch_name)
+			if branch_lengths is not None:
+				if not isinstance(branch_lengths, np.ndarray) \
+					or branch_lengths.ndim != 1 \
+					or not np.issubdtype(branch_lengths.dtype, np.integer):
+					raise TypeError(
+						f"Lunghezze del branch '{branch_name}' non valide: "
+						f"Atteso: array 1D di interi."
+						f"Ricevuto: shape {branch_lengths.shape}, dtype {branch_lengths.dtype}"
+					)
+
+				if len(branch_lengths) != n_samples:
+					raise ValueError(
+						f"Lunghezze del branch '{branch_name}' disallineate: "
+						f"len(lengths)={len(branch_lengths)}, len(y)={n_samples}"
+					)
+
+				self.lengths[branch_name] = torch.as_tensor(
+					np.ascontiguousarray(branch_lengths),
+					dtype=torch.long,
+					device="cpu",
+				)
+
+		self.metadata = metadata
+		self.num_classes = num_classes
+		self.y = torch.as_tensor(
+			np.ascontiguousarray(y_raw),
+			dtype=torch.long,
+			device="cpu",
+		)
+
+		# end
+
+	def __len__(self):
+		return len(self.y)
+
+		# end
+
+	def __num_classes__(self):
+		return self.num_classes
+
+		# end
+
+	def __getitem__(self, idx):
+		inputs_dict = {
+			branch_name: tensor[idx]
+			for branch_name, tensor in self.inputs.items()
+		}
+
+		if not self.lengths:
+			return inputs_dict, self.y[idx]
+
+		lengths_dict = {
+			branch_name: tensor[idx]
+			for branch_name, tensor in self.lengths.items()
+		}
+
+		return inputs_dict, self.y[idx], lengths_dict
+
+		# end
+
+	# end class
+
+#	########################################################################	#
 #	Funzioni principali
 
+def load_or_build_representations(
+		sc: SessionConfig,
+		rc: RuntimeConfig,
+	) -> tuple[dict[str, np.ndarray], pd.DataFrame]:
+	"""Carica dalla cache condivisa le rappresentazioni grezze richieste dalla sessione oppure le genera una sola volta a partire dal file '.pickle' originale.
+
+	La funzione interroga le proprietà del modello (`sc.model.uses_packets` e `sc.model.uses_histograms`) per recuperare soltanto le viste necessarie, garantendo che tutte le rappresentazioni condividano la stessa popolazione filtrata (`metadata.csv`). Quando è attiva l'ispezione di flussi specifici (`rc.launch.flows_to_inspect`), la cache viene completamente bypassata per evitare di leggere o sovrascrivere dati parziali.
+
+	Args:
+		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
+		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
+
+	Raises:
+		TypeError: Se 'sc' o 'rc' non sono istanze di SessionConfig e RuntimeConfig.
+		FileNotFoundError: Se il file originale '.pickle' specificato in 'rc.launch.dataset' non esiste.
+		ValueError: Se i dati caricati dalla cache risultano disallineati con i metadati condivisi.
+
+	Returns:
+		tuple[dict[str, np.ndarray], pd.DataFrame]:
+			- **raw_inputs (dict[str, np.ndarray])**: Dizionario indicizzato per 'input_kind' contenente le sole rappresentazioni richieste dal modello (es. `'packets'`, `'histograms'`).
+			- **metadata (pd.DataFrame)**: DataFrame dei metadati condivisi per la popolazione filtrata (`FlowID`, `DatasetID`, `Label`, `RealPackets`).
+	"""
+
+	#	----------------------------------------------------------------	#
+	#   Validazione dei parametri.
+
+	if not isinstance(sc, SessionConfig):
+		raise TypeError(
+			"Errore nel caricamento delle rappresentazioni: \n"
+			f"Atteso 'SessionConfig', ricevuto '{type(sc).__name__}'."
+		)
+
+	if not isinstance(rc, RuntimeConfig):
+		raise TypeError(
+			"Errore nel caricamento delle rappresentazioni: \n"
+			f"Atteso 'RuntimeConfig', ricevuto '{type(rc).__name__}'."
+		)
+
+	#	----------------------------------------------------------------	#
+	#	CASO SPECIALE: bypass completo della cache quando si ispezionano singoli flussi.
+
+	if rc.launch.flows_to_inspect is not None:
+		return mirage_pickle_converter(
+			sc, rc,
+			build_packets=sc.model.uses_packets,
+			build_histograms=sc.model.uses_histograms,
+		)
+
+	#	----------------------------------------------------------------	#
+	#	Inizializzazione e validazione.
+
+	raw_inputs = {}
+
+	pickle_path, meta_path, packets_path, histograms_path = _build_cache_paths(sc, rc)
+
+	if not pickle_path.is_file():
+		raise FileNotFoundError(
+			"Errore nel caricamento del dataset originale. \n"
+			f"File non trovato: '{pickle_path}'"
+		)
+
+	#	----------------------------------------------------------------	#
+	#   Tentativo di caricamento dalla cache esistente.
+
+	metadata = pd.read_csv(meta_path) if meta_path.is_file() else None
+
+	# Si leggono i file .npz solo se esiste anche metadata.csv, così da garantire che tutte le viste caricate appartengano alla stessa popolazione.
+	if metadata is not None:
+		if sc.model.uses_packets and packets_path.is_file():
+			with np.load(packets_path, allow_pickle=False) as archive:
+				raw_inputs["packets"] = archive["data"].astype(np.float32, copy=False)
+			print(f"\nCaricata cache 'packets' (shape={raw_inputs['packets'].shape}) da: {packets_path}")
+
+		if sc.model.uses_histograms and histograms_path.is_file():
+			with np.load(histograms_path, allow_pickle=False) as archive:
+				raw_inputs["histograms"] = archive["data"].astype(np.float32, copy=False)
+			print(f"\nCaricata cache 'histograms' (shape={raw_inputs['histograms'].shape}) da: {histograms_path}")
+
+		# Controllo di coerenza tra la lunghezza di metadata e ciascuna vista caricata.
+		for kind, arr in raw_inputs.items():
+			if len(arr) != len(metadata):
+				raise ValueError(
+					f"Errore di coerenza nella cache '{kind}': \n"
+					f"Numero di campioni ({len(arr)}) non allineato con metadata ({len(metadata)})."
+				)
+
+	#	----------------------------------------------------------------	#
+	#   Determinazione delle componenti mancanti.
+
+	# se il modello richiede 'packets' ma il relativo file non è stato caricato dalla cache.
+	need_packets = sc.model.uses_packets and "packets" not in raw_inputs
+
+	# se il modello richiede 'histograms' (con mtu/bin_size correnti) ma il file non è in cache.
+	need_histograms = sc.model.uses_histograms and "histograms" not in raw_inputs
+
+	# se 'metadata.csv' non esiste ancora nella cartella di cache per i filtri selezionati.
+	need_metadata = metadata is None
+
+	#	----------------------------------------------------------------	#
+	#	Generazione su disco delle componenti mancanti.
+
+	if need_metadata or need_packets or need_histograms:
+		generated, generated_meta = mirage_pickle_converter(
+			sc, rc,
+			build_packets=need_packets,
+			build_histograms=need_histograms,
+		)
+
+
+		meta_path.parent.mkdir(parents=True, exist_ok=True)
+
+		if need_metadata:
+			metadata = generated_meta
+			metadata.to_csv(meta_path, index=False, lineterminator="\n")
+			print(f"Salvati metadati (di {len(metadata)} righe) in: {meta_path}")
+
+		else:
+			# Se metadata.csv esisteva già in cache, verifica che la nuova vista rigenerata dal .pickle abbia esattamente la stessa popolazione e nello stesso ordine.
+			if len(generated_meta) != len(metadata) \
+				or not np.array_equal(generated_meta["FlowID"], metadata["FlowID"]):
+				raise ValueError(
+					"Errore di coerenza con la cache esistente: \n"
+					"I flussi generati dal file '.pickle' non coincidono con 'metadata.csv' "
+					f"(generati: {len(generated_meta)}, in cache: {len(metadata)})."
+				)
+
+		if need_packets:
+			raw_inputs["packets"] = generated["packets"]
+			np.savez_compressed(packets_path, data=raw_inputs["packets"])
+			print(f"\nSalvata cache 'packets' (shape={raw_inputs['packets'].shape}) in: {packets_path}")
+
+		if need_histograms:
+			raw_inputs["histograms"] = generated["histograms"]
+			np.savez_compressed(histograms_path, data=raw_inputs["histograms"])
+			print(f"\nSalvata cache 'histograms' (shape={raw_inputs['histograms'].shape}) in: {histograms_path}")
+
+	#	----------------------------------------------------------------	#
+	#	Ritorno delle rappresentazioni richieste e dei metadati condivisi.
+
+	return raw_inputs, metadata
+
+	# end
+
 def load_dataset(
-		dataset_path: Path,
 		labels_map_path: Path,
 		reference_labels_path: Path,
 		sc: SessionConfig,
 		rc: RuntimeConfig,
-	) -> tuple[np.ndarray, np.ndarray, pd.DataFrame, list]:
-	"""Carica il dataset dal file PICKLE specificato.
-
-	Se il flag `is_flowpic` è impostato su True nella configurazione della sessione, questa funzione dovrebbe caricare il dataset FlowPic precomputato dal file .npz corrispondente.
+	) -> tuple[dict[str, np.ndarray], np.ndarray, pd.DataFrame, list]:
+	"""Carica (o genera tramite cache condivisa) le rappresentazioni grezze richieste dalla sessione, applica l'eventuale sub-sampling globale ed esegue la codifica delle etichette.
 
 	Args:
-		dataset_path (Path): Percorso completo del dataset da caricare.
-		labels_map_path (Path): Percorso del file di output per la mappatura delle etichette. 
-		reference_labels_path (Path): Percorso del file JSON contenente la mappatura di riferimento delle etichette.
+		labels_map_path (Path): Percorso del file JSON di output per la mappatura delle etichette.
+		reference_labels_path (Path): Percorso del file JSON contenente la mappatura di riferimento delle etichette (se presente).
 		sc (SessionConfig): Configurazione dei parametri di sessione per l'esperimento corrente.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
-	
+
 	Returns:
-		tuple[np.ndarray, np.ndarray, pd.DataFrame, list]: Una tupla contenente i dati dei flussi (X_raw), il vettore di etichette codificate (y_encoded) e i relativi metadati (metadata), insieme ai nomi delle classi (class_names).
+		tuple[dict[str, np.ndarray], np.ndarray, pd.DataFrame, list]:
+			- **raw_inputs**: Dizionario indicizzato per 'input_kind' (es. `'packets'`, `'histograms'`).
+			- **y_encoded**: Vettore 1D di etichette intere codificate.
+			- **metadata**: DataFrame allineato con `FlowID`, `DatasetID`, `Label`, `RealPackets`.
+			- **class_names**: Lista ordinata dei nomi delle classi.
 	"""
 
 	#	################################################################	#
-	#	Verifica dei parametri e inizializzazione.
+	#	Inizializzazione e caricamento delle rappresentazioni condivise.
 
-	if not isinstance(dataset_path, Path):
-		raise ValueError(
-			"Errore nel caricamento del dataset. \n"
-			f"Il percorso del dataset non è un oggetto Path valido. \n"
-			f"Ricevuto: '{type(dataset_path)}'"
-		)
-
-	dataset_name = Path(rc.launch.dataset).stem
+	raw_inputs, metadata = load_or_build_representations(sc, rc)
 
 	#	################################################################	#
-	#	Elaborazione del dataset in formato MIRAGE (sequenza di pacchetti).
+	#	Validazione dei metadati condivisi.
 
-	if not sc.model.is_flowpic:
-
-		if not dataset_path.exists():
-			raise ValueError(
-				"Errore nel caricamento del dataset Mirage. \n"
-				f"Il percorso del dataset non esiste. \n"
-				f"Ricevuto: '{dataset_path}'"
-			)
-
-		if not dataset_path.is_dir():
-			raise ValueError(
-				"Errore nel caricamento del dataset Mirage. \n"
-				f"Il percorso del dataset non è una directory. \n"
-				f"Ricevuto: '{dataset_path}'"
-			)
-
-		pickle_path = dataset_path / f"{dataset_name}.pickle"
-
-		# Il file pickle contiene due oggetti salvati in sequenza:
-		# 1. X_raw : i dati numerici dei flussi di traffico, in formato numpy array.
-		# 2. y_raw : le etichette corrispondenti ai flussi.
-		# Ogni chiamata a pickle.load() legge il successivo oggetto nel file.
-		with open(pickle_path, "rb") as f:
-			X_raw = np.array(pickle.load(f), dtype=np.float32)
-			y_raw = np.array(pickle.load(f))
-
-		print(f"\nCaricato dataset (shape={X_raw.shape}) da: {pickle_path}")
-
-		metadata = pd.DataFrame({
-			"FlowID": np.arange(len(X_raw)),
-			"DatasetID": np.arange(len(X_raw)),
-			"Label": y_raw,
-			"RealPackets": np.array([len(remove_padding(flow)[0]) for flow in X_raw]),
-		})
-
-		# # Caricamento dei metadati in formato CSV.
-		# metadata_flowpic = pd.read_csv("/Users/mgcarofano/Documents/Magistrale UNINA/QML-for-Traffic-Classification/Dataset/flowpic/2019/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata.csv")
-
-		# assert metadata.shape == metadata_flowpic.shape, \
-		# 	"I metadati non hanno la stessa forma." \
-		# 	f"Mirage: {metadata.shape}, Flowpic: {metadata_flowpic.shape}"
-		# diff = metadata.compare(
-		# 	metadata_flowpic,
-		# 	result_names=("metadata", "metadata_flowpic"),
-		# )
-
-		# print(f"Numero di righe diverse: {len(diff)}")
-		# print(diff)
-
-	#	################################################################	#
-	#	Elaborazione del dataset in formato FLOWPIC (istogrammi 2D).
-
-	elif sc.model.is_flowpic:
-
-		npz_path = dataset_path / f"{dataset_name}.npz"
-		meta_path = dataset_path / f"{dataset_name}.csv"
-
-		if not npz_path.is_file() or not meta_path.is_file():
-
-			npz_path.parent.mkdir(parents=True, exist_ok=True)
-			meta_path.parent.mkdir(parents=True, exist_ok=True)
-
-			# Se i file precomputati non esistono, vengono generati utilizzando mirage_pickle_converter().
-			histograms, metadata = mirage_pickle_converter(sc, rc)
-
-			# Salvataggio degli istogrammi 2D FlowPic in formato NumPy.
-			np.savez_compressed(npz_path, data=histograms)
-			print(f"\nSalvato dataset (shape={histograms.shape}) in: {npz_path}")
-
-			# Salvataggio dei metadati in formato CSV.
-			metadata.to_csv(
-				meta_path,
-				index=False,
-				lineterminator="\n",
-			)
-			print(f"Salvati metadati (di {len(metadata)} righe) in: {meta_path} ")
-
-		else:
-
-			if not dataset_path.exists():
-				raise ValueError(
-					"Errore nel caricamento del dataset Flowpic. \n"
-					f"Il percorso del dataset non esiste. \n"
-					f"Ricevuto: '{dataset_path}'"
-				)
-
-			if not dataset_path.is_dir():
-				raise ValueError(
-					"Errore nel caricamento del dataset Flowpic. \n"
-					f"Il percorso del dataset non è una directory. \n"
-					f"Ricevuto: '{dataset_path}'"
-				)
-
-			# Caricamento degli istogrammi 2D FlowPic precomputati.
-			with np.load(npz_path, allow_pickle=False) as archive:
-				histograms = archive["data"].astype(np.float32, copy=False)
-
-			# Caricamento dei metadati in formato CSV.
-			metadata = pd.read_csv(meta_path)
-
-			print(f"\nCaricato dataset (shape={histograms.shape}) da: {npz_path}")
-			print(f"Caricati metadati (di {len(metadata)} righe) da: {meta_path} ")
-
-			# end if
-
-		# # Prima di procedere con split/training, si verifica che gli istogrammi e i metadati siano allineati.
-		# if histograms.shape[0] != len(metadata):
-		# 	raise ValueError("Disallineamento tra istogrammi e metadati!")
-
-		X_raw = histograms
-		y_raw = metadata["Label"].values
-
-	# end if is_flowpic
-
-	#	################################################################	#
-	#	Verifica della correttezza dei dati.
-	
-	if X_raw is None or len(X_raw) == 0:
+	if metadata is None or not isinstance(metadata, pd.DataFrame) or metadata.empty:
 		raise ValueError(
 			"Errore nella generazione del dataset: "
-			"Dati mancanti."
-		)
-	
-	if y_raw is None or len(y_raw) == 0:
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Etichette mancanti."
+			"Metadati mancanti, vuoti o non validi."
 		)
 
-	if len(X_raw) != len(y_raw):
+	if not {"FlowID", "DatasetID", "Label"}.issubset(metadata.columns):
 		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Dati e etichette non sono allineati."
-		)
-
-	if not sc.model.is_flowpic:
-		if X_raw.ndim != 3 or min(X_raw.shape[1:]) < 1:
-			raise ValueError(
-				"Formato del dataset Mirage non valido. \n"
-				f"Atteso: dimensioni positive. "
-				f"Ricevuto: {X_raw.shape}."
-			)
-		
-		X_raw = np.ascontiguousarray(X_raw, dtype=np.float32)
-		if not np.isfinite(X_raw).all():
-			raise ValueError("Errore nel calcolo del dataset Mirage: valori non finiti.")
-		
-	elif sc.model.is_flowpic:
-		dim = sc.traffic.mtu // sc.traffic.bin_size
-		expected = (1, dim, dim)
-		if X_raw.ndim != 4 or tuple(X_raw.shape[1:]) != expected:
-			raise ValueError(
-				"Formato del dataset Flowpic non valido. \n"
-				f"Atteso: (N, {expected}), "
-				f"Ricevuto: {X_raw.shape}."
-			)
-		
-		if not np.isfinite(X_raw).all() or np.any(X_raw < 0):
-			raise ValueError(
-				"Errore nel calcolo del dataset Flowpic: "
-				"valori non finiti o negativi."
-			)
-
-		# end if
-
-	#	################################################################	#
-	#	Verifica della correttezza dei metadati.
-
-	if metadata is None or not isinstance(metadata, pd.DataFrame):
-		raise ValueError(
-			"Errore nella generazione del dataset: "
-			"Metadati mancanti o non validi."
+			"Errore nella generazione del dataset: \n"
+			f"Colonne obbligatorie mancanti in metadata. "
+			f"Trovate: {list(metadata.columns)}."
 		)
 
 	if list(metadata["DatasetID"]) != list(range(len(metadata))):
@@ -1136,44 +1430,116 @@ def load_dataset(
 			"DatasetID non contiguo!"
 		)
 
-	if len(metadata) != len(y_raw) or not {"FlowID", "DatasetID"}.issubset(metadata):
+	y_raw = metadata["Label"].values
+	if pd.isna(y_raw).any():
 		raise ValueError(
 			"Errore nella generazione del dataset: "
-			"Metadati incompleti o non allineati. \n"
-			f"Atteso: {len(y_raw)} righe con colonne 'FlowID' e 'DatasetID'. \n"
-			f"Ricevuto: {len(metadata)} righe con colonne {list(metadata.columns)}."
+			"La colonna 'Label' dei metadati contiene valori mancanti o NaN."
 		)
 
+	n_samples = len(metadata)
+
 	#	################################################################	#
-	#	Riduzione del dataset (opzionale).
+	#	Validazione delle rappresentazioni grezze richieste dal modello.
+
+	# Si utilizza set(...) per confrontare le chiavi di raw_inputs ignorandone l'ordine di inserimento.
+	# La proprietà 'sc.model.input_kinds' già restituisce la tupla di rappresentazioni senza duplicati.
+	expected_kinds = set(sc.model.input_kinds)
+	if set(raw_inputs.keys()) != expected_kinds:
+		raise ValueError(
+			"Errore nella generazione del dataset: \n"
+			f"Rappresentazioni attese: {sorted(expected_kinds)}. "
+			f"Ricevute: {sorted(raw_inputs.keys())}."
+		)
+
+	if "packets" in raw_inputs:
+		packets = raw_inputs["packets"]
+
+		if packets.ndim != 3 \
+			or len(packets) != n_samples \
+			or min(packets.shape[1:]) < 1:
+			raise ValueError(
+				"Rappresentazione 'packets' non valida. \n"
+				f"Atteso: ({n_samples}, T, F) con T, F >= 1. "
+				f"Ricevuto: {packets.shape}."
+			)
+
+		packets = np.ascontiguousarray(packets, dtype=np.float32)
+		if not np.isfinite(packets).all():
+			raise ValueError(
+				"Rappresentazione 'packets' non valida: "
+				"trovati valori non finiti."
+			)
+
+		raw_inputs["packets"] = packets
+
+		# end if "packets"
+
+	if "histograms" in raw_inputs:
+		histograms = raw_inputs["histograms"]
+		dim = sc.traffic.mtu // sc.traffic.bin_size
+		expected_shape = (1, dim, dim)
+
+		if histograms.ndim != 4 or len(histograms) != n_samples \
+			or tuple(histograms.shape[1:]) != expected_shape:
+			raise ValueError(
+				"Rappresentazione 'histograms' non valida. \n"
+				f"Atteso: ({n_samples}, {expected_shape}). "
+				f"Ricevuto: {histograms.shape}."
+			)
+
+		if not np.isfinite(histograms).all() or np.any(histograms < 0):
+			raise ValueError(
+				"Rappresentazione 'histograms' non valida: "
+				"trovati valori non finiti o negativi."
+			)
+
+		raw_inputs["histograms"] = np.ascontiguousarray(histograms, dtype=np.float32)
+
+		# end if "histograms"
+
+	#	################################################################	#
+	#	Riduzione del dataset (opzionale) sugli indici condivisi.
 
 	# Se il rapporto di sub-sampling è inferiore a 1.0, si riduce il dataset di conseguenza.
-	if sc.kfold.sub_sample_ratio < 1.0 and len(X_raw) > 0:
+	if sc.kfold.sub_sample_ratio < 1.0 and n_samples > 0:
+
+		# Seleziona un sottoinsieme stratificato degli indici globali preservando la distribuzione delle classi.
 		selected_indices, _ = train_test_split(
-			np.arange(len(X_raw)),
+			np.arange(n_samples),
 			train_size=sc.kfold.sub_sample_ratio,
 			stratify=y_raw,
 			random_state=rc.launch.random_seed
 		)
 
-		X_raw, y_raw, metadata = extract_subset(X_raw, y_raw, metadata, selected_indices)
+		# Applica gli stessi indici selezionati a tutte le rappresentazioni, alle etichette e ai metadati.
+		selected_indices = np.asarray(selected_indices, dtype=np.int64)
 
-		if len(X_raw) != len(y_raw) or len(y_raw) != len(metadata):
-			raise ValueError("Disallineamento dopo la riduzione del dataset!")
+		raw_inputs = {
+			kind: arr[selected_indices]
+			for kind, arr in raw_inputs.items()
+		}
+		y_raw = y_raw[selected_indices]
+		metadata = metadata.iloc[selected_indices].copy().reset_index(drop=True)
 
-		# end if SUB_SAMPLE_RATIO
+		# Verifica che tutte le rappresentazioni restino allineate ai metadati dopo il taglio.
+		if any(len(arr) != len(metadata) for arr in raw_inputs.values()):
+			raise ValueError("Disallineamento tra rappresentazioni e metadati dopo il sub-sampling!")
+
+		# end if sub_sample_ratio
 
 	#	################################################################	#
 	#	Generazione delle etichette per le classi del dataset.
 	#	Codifica le etichette del dataset utilizzando LabelEncoder.
 
 	le = LabelEncoder()
-
 	y_encoded = le.fit_transform(y_raw)
 	ordinal_classes = np.unique(y_encoded)
-	labels_map = {}
-	for l, c in zip(ordinal_classes, le.inverse_transform(ordinal_classes)):
-		labels_map[int(l)] = c.item() if isinstance(c, np.generic) else c
+
+	labels_map = {
+		int(l): (c.item() if isinstance(c, np.generic) else c)
+		for l, c in zip(ordinal_classes, le.inverse_transform(ordinal_classes))
+	}
 
 	if len(y_raw) != len(y_encoded):
 		raise ValueError(
@@ -1188,8 +1554,9 @@ def load_dataset(
 	if reference_labels_path is not None:
 		import json
 
-		if Path(reference_labels_path).is_file():
-			with Path(reference_labels_path).open(encoding="utf-8") as stream:
+		reference_labels_path = Path(reference_labels_path)
+		if reference_labels_path.is_file():
+			with reference_labels_path.open(encoding="utf-8") as stream:
 				config_labels_map = json.load(stream)
 
 			# Le chiavi lette da JSON sono stringhe. Vengono prima convertite per essere confrontate.
@@ -1197,8 +1564,12 @@ def load_dataset(
 			if config_labels_map != labels_map:
 				raise ValueError(
 					"Le etichette del dataset non corrispondono a quelle salvate nella configurazione. \n"
-					f"Atteso: {len(config_labels_map)} etichette. \n{sorted(config_labels_map.values())} \n"
-					f"Ricevuto: {len(labels_map)} etichette. \n{sorted(labels_map.values())}"
+
+					f"Atteso: {len(config_labels_map)} etichette. \n"
+					f"{sorted(config_labels_map.values())} \n"
+
+					f"Ricevuto: {len(labels_map)} etichette. \n"
+					f"{sorted(labels_map.values())}"
 				)
 
 		else:
@@ -1212,135 +1583,182 @@ def load_dataset(
 	num_classes = check_positive_int(len(labels_map), "num_classes")
 	y_encoded = check_integer_array(y_encoded, num_classes, "y_encoded", allow_duplicates=True)
 	if set(labels_map) != set(range(num_classes)):
-		raise ValueError("Le chiavi di 'labels_map' non sono consecutive.")
+		raise ValueError("Le chiavi di 'labels_map' non sono consecutive o non partono da 0.")
 
 	class_names = [labels_map[i] for i in range(num_classes)]
 
 	if rc.launch.exec_mode_train or rc.flags.save_output:
 		atomic_dump_json(labels_map_path, labels_map)
 
-	return X_raw, y_encoded, metadata, class_names
+	return raw_inputs, y_encoded, metadata, class_names
 
 	# end
 
 def compute_data_loaders(
-		X_raw, y_encoded, metadata,
-		train_indices, val_indices, test_indices,
-		fold_scaler_path,
-		scaler_save_path,
-		num_classes, pin_memory, dtype,
+		raw_inputs: dict[str, np.ndarray], y_encoded: np.ndarray, metadata: pd.DataFrame,
+		train_indices: np.ndarray, val_indices: np.ndarray, test_indices: np.ndarray,
+		artifact_dir: Path, output_dir: Path | None,
+		num_classes: int, pin_memory: bool, dtype: torch.dtype, batch_size: int,
 		sc: SessionConfig,
 		rc: RuntimeConfig,
 	):
 
 	#	-------------------------------------------------------------	#
-	#	Applicazione degli indici di suddivisione sul dataset completo.
+	#	Inizializzazione e validazione degli indici condivisi.
 
-	X_train, y_train, metadata_train = extract_subset(X_raw, y_encoded, metadata, train_indices)
-	X_val, y_val, metadata_val = extract_subset(X_raw, y_encoded, metadata, val_indices)
-	X_test, y_test, metadata_test = extract_subset(X_raw, y_encoded, metadata, test_indices)
+	n_samples = len(metadata)
 
 	# Verifica della lunghezza dei set risultanti rispetto al dataset originale.
-	if len(X_train) + len(X_val) + len(X_test) != len(X_raw):
+	if len(train_indices) + len(val_indices) + len(test_indices) != n_samples:
 		raise ValueError(
 			"Errore nella verifica degli split: \n"
 			"La somma dei campioni Train, Val e Test non corrisponde al totale!"
 		)
 
-	#	------------------------------------------------------------	#
-	#	Estrazione delle lunghezze reali dei flussi (solo per dataset Mirage).
+	y_train = y_encoded[train_indices]
+	y_val = y_encoded[val_indices]
+	y_test = y_encoded[test_indices]
 
-	lengths_train = None
-	lengths_val = None
-	lengths_test = None
-
-	if not sc.model.is_flowpic:
-		lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
-		if np.any((lengths < 1)):
-			raise ValueError(
-				"Errore nel caricamento del vettore delle lunghezze: \n"
-				"Ogni flusso Mirage deve contenere almeno un pacchetto reale."
-			)
-
-		height = X_raw.shape[1]
-		if np.any((lengths > height)):
-			raise ValueError(
-				"Errore nel caricamento del vettore delle lunghezze: \n"
-				"Ogni flusso Mirage non può contenere più pacchetti reali dell'altezza del tensore. \n"
-			)
-		
-		lengths_train = lengths[train_indices]
-		lengths_val = lengths[val_indices]
-		lengths_test = lengths[test_indices]
+	metadata_train = metadata.iloc[train_indices].copy().reset_index(drop=True)
+	metadata_val = metadata.iloc[val_indices].copy().reset_index(drop=True)
+	metadata_test = metadata.iloc[test_indices].copy().reset_index(drop=True)
 
 	#	------------------------------------------------------------	#
-	#	Costruzione dello scaler per il preprocessing dei dati.
+	#	Estrazione delle lunghezze reali dei flussi (solo se almeno un branch usa 'packets').
+
+	packets_lenghts = None
+
+	if sc.model.uses_packets:
+		packets_lengths = metadata["RealPackets"].to_numpy(dtype=np.int64)
+		if np.any(packets_lengths < 1):
+			raise ValueError(
+				"Errore nel caricamento del vettore delle lunghezze: \n"
+				"Ogni flusso 'packets' deve contenere almeno un pacchetto reale."
+			)
+
+		height = raw_inputs["packets"].shape[1]
+		if np.any(packets_lengths > height):
+			raise ValueError(
+				"Errore nel caricamento del vettore delle lunghezze: \n"
+				"Ogni flusso 'packets' non può contenere più pacchetti reali dell'altezza del tensore."
+			)
+
+		# end if 'uses_packets'
+
+	#	------------------------------------------------------------	#
+	#	Costruzione dello scaler per ciascun branch.
 	#	Oppure, se disponibile, recupera lo scaler associato al checkpoint del fold corrente.
+	#	Applicazione della strategia di preprocessing, isolato per ciascun branch (scaler e mask indipendenti).
 
-	# Utilizza i dati di training e le lunghezze reali dei flussi.
-	scaler = build_scaler(X_train, lengths_train, fold_scaler_path, scaler_save_path, sc, rc)
+	train_inputs = {}
+	val_inputs = {}
+	test_inputs = {}
 
-	#	------------------------------------------------------------	#
-	#	Applicazione della strategia di data preprocessing.
+	train_lengths_dict = {}
+	val_lengths_dict = {}
+	test_lengths_dict = {}
 
-	def apply_data_preprocessing(features, scaler, lengths):
-		""" Applica il preprocessing ai dati utilizzando lo scaler specificato, lavorando solo sulle lunghezze valide dei campioni. """
+	for branch in sc.model.branches:
 
-		# Recupera l'altezza e la larghezza dell'input del modello.
-		X_shape = features.shape
-		height = X_shape[1]
-		width = X_shape[-1]
+		#	--------------------------------------------------------	#
+		#	Estrazione degli split e delle lunghezze del branch.
 
-		X_proc = features.astype(np.float32, copy=True)
-		X_proc = X_proc.reshape(-1, width)
-		X_proc = scaler.transform(X_proc)
-		X_proc = X_proc.reshape(X_shape)
+		X_kind = raw_inputs[branch.input_kind]
 
-		# Caso Mirage: tensore 3D (N, H, W) con mascheramento tramite lengths.
-		# Applicazione della maschera per azzerare i valori non validi, se richiesta.
-		if lengths is not None and sc.preprocessing.apply_length_mask:
-			valid = np.arange(height)[None, :] < lengths[:, None]
-			X_proc[~valid] = 0.0
+		X_train_raw = X_kind[train_indices]
+		X_val_raw = X_kind[val_indices]
+		X_test_raw = X_kind[test_indices]
 
-		#	################################################################	#
+		if branch.input_kind == "packets":
+			branch_train_lenghts_list = packets_lengths[train_indices]
+			branch_val_lenghts_list = packets_lengths[val_indices]
+			branch_test_lenghts_list = packets_lengths[test_indices]
 
-		return X_proc.astype(np.float32, copy=False)
+		else:
+			branch_train_lenghts_list = None
+			branch_val_lenghts_list = None
+			branch_test_lenghts_list = None
 
-		# end
+		#	--------------------------------------------------------	#
+		#	Fit dello scaler e applicazione del preprocessing.
 
-	X_train = apply_data_preprocessing(X_train, scaler, lengths_train)
-	X_val = apply_data_preprocessing(X_val, scaler, lengths_val)
-	X_test = apply_data_preprocessing(X_test, scaler, lengths_test)
+		branch_scaler_path = artifact_dir / f"scaler_{branch.name}.pkl"
+		branch_new_scaler_path = (
+			output_dir / f"scaler_{branch.name}.pkl"
+			if output_dir is not None
+			else None
+		)
+
+		scaler = build_scaler(
+			X_train_raw,
+			branch_train_lenghts_list,
+			branch_scaler_path,
+			branch_new_scaler_path,
+			branch.preprocessing,
+			rc,
+		)
+
+		train_inputs[branch.name] = apply_data_preprocessing(X_train_raw, scaler, branch_train_lenghts_list, branch.preprocessing)
+		val_inputs[branch.name] = apply_data_preprocessing(X_val_raw, scaler, branch_val_lenghts_list, branch.preprocessing)
+		test_inputs[branch.name] = apply_data_preprocessing(X_test_raw, scaler, branch_test_lenghts_list, branch.preprocessing)
+
+		train_lengths_dict[branch.name] = branch_train_lenghts_list
+		val_lengths_dict[branch.name] = branch_val_lenghts_list
+		test_lengths_dict[branch.name] = branch_test_lenghts_list
+
+		# end for branch
 
 	#	------------------------------------------------------------	#
 	#	Stampa di debug dei dataset di Train / Validation / Test.
 
 	if rc.flags.debug:
-		print(f"\nTrain shape: {X_train.shape} ({len(X_train) / len(X_raw):.1%})")
+		print(f"\nTrain samples: {len(y_train)} ({len(y_train) / n_samples:.1%})")
 		print("Head:\n", metadata_train.head())
-		print(f"\nValidation shape: {X_val.shape} ({len(X_val) / len(X_raw):.1%})")
+		print(f"\nValidation samples: {len(y_val)} ({len(y_val) / n_samples:.1%})")
 		print("Head:\n", metadata_val.head())
-		print(f"\nTest shape: {X_test.shape} ({len(X_test) / len(X_raw):.1%})")
+		print(f"\nTest samples: {len(y_test)} ({len(y_test) / n_samples:.1%})")
 		print("Head:\n", metadata_test.head())
+
+		for branch in sc.model.branches:
+			print(
+				"  "
+				f"[BRANCH: {branch.name}] "
+				f"train={train_inputs[branch.name].shape}, "
+				f"val={val_inputs[branch.name].shape}, "
+				f"test={test_inputs[branch.name].shape}"
+			)
 	
-	#   ------------------------------------------------------------    #
-	#	Costruzione dell'oggetto Dataset per PyTorch.
-	#	Costruzione dei DataLoader per PyTorch.
-	#	Verifica della lunghezza dei Loader.
+	#	------------------------------------------------------------	#
+	#	Generazione dei DataLoader per gli split.
 
 	def get_data_loader(
-			features, labels, metadata, lengths,
-			num_classes, dtype,
-			shuffle=False, drop_last=False):
-		""" Crea un DataLoader per il dataset specificato. La batch size è definita nella configurazione della sessione. Il numero di workers è impostato a 0. """
+			inputs_dict, labels, meta, lengths_dict,
+			shuffle=False, drop_last=False,
+		):
+		""" Crea un DataLoader con batch_size esplicito e num_workers=0. """
 
-		ds = TrafficDataset(
-			features, labels, metadata, lengths,
-			num_classes, dtype
-		)
+		#	------------------------------------------------------------	#
+		#	Costruzione dell'oggetto Dataset per PyTorch.
+
+		if sc.model.is_unimodal:
+			b_name = sc.model.branch.name
+			ds = TrafficDataset(
+				inputs_dict[b_name], labels, meta, lengths_dict[b_name],
+				num_classes, dtype,
+			)
+
+		else:
+			ds = MultimodalTrafficDataset(
+				inputs_dict, labels, meta, lengths_dict,
+				num_classes, dtype,
+			)
+
+		#	------------------------------------------------------------	#
+		#	Costruzione dei DataLoader per PyTorch.
+		#	Verifica della lunghezza dei Loader.
 
 		dl = DataLoader(
-			ds, sc.fit.training.batch_size,
+			ds, batch_size,
 			num_workers=0,
 			shuffle=shuffle, drop_last=drop_last,
 			pin_memory=pin_memory,
@@ -1348,8 +1766,8 @@ def compute_data_loaders(
 
 		if len(dl) == 0:
 			raise ValueError(
-				f"Il DataLoader è vuoto. "
-				"Controlla la configurazione del dataset."
+				"Il DataLoader è vuoto. "
+				"Controlla la configurazione del dataset e del batch_size."
 			)
 
 		return dl
@@ -1357,19 +1775,16 @@ def compute_data_loaders(
 		# end
 	
 	train_loader = get_data_loader(
-		X_train, y_train, metadata_train, lengths_train,
-		num_classes=num_classes, dtype=dtype,
+		train_inputs, y_train, metadata_train, train_lengths_dict,
 		shuffle=True, drop_last=True,
 	)
 
 	val_loader = get_data_loader(
-		X_val, y_val, metadata_val, lengths_val,
-		num_classes=num_classes, dtype=dtype,
+		val_inputs, y_val, metadata_val, val_lengths_dict,
 	)
 
 	test_loader = get_data_loader(
-		X_test, y_test, metadata_test, lengths_test,
-		num_classes=num_classes, dtype=dtype,
+		test_inputs, y_test, metadata_test, test_lengths_dict,
 	)
 
 	return train_loader, val_loader, test_loader
@@ -1377,7 +1792,6 @@ def compute_data_loaders(
 	# end
 
 def prepare_data_pipeline(
-		dataset_path: Path,
 		labels_map_path: Path,
 		reference_labels_path: Path,
 		device: torch.device,
@@ -1385,10 +1799,10 @@ def prepare_data_pipeline(
 		sc: SessionConfig,
 		rc: RuntimeConfig,
 	) -> tuple:
-	"""Carica il dataset e pianifica gli split per holdout o cross-validation.
+	"""Carica le rappresentazioni condivise del dataset e pianifica gli split per holdout o cross-validation.
 
 	Args:
-		dataset_path (Path): Percorso del dataset da caricare.
+		labels_map_path (Path): Percorso del file JSON di output per la mappatura delle etichette.
 		reference_labels_path (Path): Percorso del file JSON contenente la mappatura di riferimento delle etichette.
 		device (torch.device): Il device su cui eseguire i calcoli.
 		dtype (torch.dtype): Il tipo di dato da utilizzare per i tensori.
@@ -1396,33 +1810,40 @@ def prepare_data_pipeline(
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Returns:
-		tuple: la lista degli indici dei fold, i nomi delle classi ordinati per ID, la forma dell'input del modello, la funzione prepare_fold che costruisce gli split Train / Val / Test e restituisce gli indici e i DataLoader corrispondenti.
+		tuple
 	"""
 
 	#	-----------------------------------------------------------------	#
 
-	# Caricamento del dataset grezzo e delle etichette codificate.
-	X_raw, y_encoded, metadata, class_names = load_dataset(
-		dataset_path, labels_map_path, reference_labels_path,
-		sc, rc
+	# Caricamento delle rappresentazioni condivise.
+	raw_inputs, y_encoded, metadata, class_names = load_dataset(
+		labels_map_path, reference_labels_path,
+		sc, rc,
 	)
 
-	input_shape = (X_raw.shape[-2], X_raw.shape[-1])
+	# Mappa univoca delle dimensioni spaziali/sequenziali attesa da ciascun branch.
+	input_shapes = {
+		branch.name: (
+			raw_inputs[branch.input_kind].shape[-2],
+			raw_inputs[branch.input_kind].shape[-1]
+		)
+		for branch in sc.model.branches
+	}
 
-	# Generazione degli split per la cross-validation.
-	folds = split_dataset(X_raw, y_encoded, sc, rc)
+	# Generazione degli split esterni condivisi da tutti i branch.
+	folds = split_dataset(y_encoded, sc, rc)
 
 	#	-----------------------------------------------------------------	#
+	#	Funzione per la preparazione del singolo fold.
 
 	def prepare_fold(fold_index: int, artifact_dir: Path, output_dir: Path = None):
-		""" Prepara gli indici e i loader del fold richiesto. """
+		"""Prepara gli indici condivisi e i DataLoader del fold richiesto."""
 
 		fold_splits_path = artifact_dir / "split_indices.npz"
 		fold_scaler_path = artifact_dir / "scaler.pkl"
 
 		# In valutazione, gli artefatti rigenerati vanno nella nuova sessione, mai nel checkpoint.
 		new_splits_path = output_dir / "split_indices.npz" if output_dir is not None else None
-		new_scaler_path = output_dir / "scaler.pkl" if output_dir is not None else None
 
 		num_classes = len(class_names)
 		pin_memory = device.type == "cuda"
@@ -1430,7 +1851,6 @@ def prepare_data_pipeline(
 		# Calcolo degli indici di suddivisione del dataset in Train / Val / Test.
 		non_test, test = folds[fold_index]
 		train, val = split_train_val(non_test, y_encoded[non_test], sc, rc)
-
 		indices = {
 			name: check_integer_array(values, y_encoded.size, name)
 			for name, values in (("train", train), ("val", val), ("test", test))
@@ -1459,6 +1879,7 @@ def prepare_data_pipeline(
 								"Errore nel caricamento degli split: \n"
 								f"Lo split '{name}' in 'fold{fold_index}' non coincide con quello del checkpoint."
 							)
+
 			except FileNotFoundError:
 				print(
 					"\nErrore nel caricamento degli split: \n"
@@ -1469,13 +1890,12 @@ def prepare_data_pipeline(
 			if new_splits_path is not None:
 				atomic_write(new_splits_path, lambda stream: np.savez_compressed(stream, **indices))
 
-		# Calcolo dei data loader per il fold corrente.
+		# Calcolo dei DataLoader per il fold corrente (usa batch_size del fit principale).
 		loaders = compute_data_loaders(
-			X_raw, y_encoded, metadata,
+			raw_inputs, y_encoded, metadata,
 			indices["train"], indices["val"], indices["test"],
-			fold_scaler_path,
-			new_scaler_path,
-			num_classes, pin_memory, dtype,
+			artifact_dir, output_dir,
+			num_classes, pin_memory, dtype, sc.fit.training.batch_size,
 			sc, rc,
 		)
 
@@ -1485,6 +1905,6 @@ def prepare_data_pipeline(
 
 	#	-----------------------------------------------------------------	#
 
-	return folds, class_names, input_shape, prepare_fold
+	return folds, class_names, input_shapes, prepare_fold
 
 	# end

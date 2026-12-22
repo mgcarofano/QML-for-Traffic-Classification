@@ -602,7 +602,7 @@ class CrossValidationConfig:
 
 		if self.test_folds == 1:
 			if self.test_ratio is None or not 0 < self.test_ratio < 1:
-				raise ValueError("Il valore di 'test_ratio' deve essere compreso tra 0 e 1, se specificato, quando la K-fold cross-validation è disabilitata.")
+				raise ValueError("Il valore di 'test_ratio' deve essere compreso tra 0 e 1 quando si utilizza un unico fold.")
 
 		if not 0 < self.sub_sample_ratio <= 1:
 			raise ValueError("La percentuale di campioni per il sub-sampling deve essere compresa tra 0 e 1.")
@@ -1674,7 +1674,7 @@ class LaunchConfig:
 	def from_defaults(cls) -> "LaunchConfig":
 		return cls(
 			source_session_id= None,
-			dataset= "mirage/2019/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata",
+			dataset= "Dataset/originals/2019/app/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata.pickle",
 			exec_mode_train= True,
 			requested_device= "auto",
 			requested_dtype= "float32",
@@ -1789,6 +1789,9 @@ class LaunchConfig:
 			requested_config= self.requested_config,
 			check_mutual_exclusion= True
 		)
+
+		if not isinstance(self.dataset, str) or not self.dataset.strip():
+			raise ValueError("Il percorso del dataset deve essere una stringa non vuota.")
 
 		if not self.exec_mode_train and self.source_session_id is None:
 			raise ValueError("La modalità di sola valutazione richiede una sessione sorgente specificata tramite 'source_session_id'.")
