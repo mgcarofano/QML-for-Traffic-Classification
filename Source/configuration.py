@@ -656,13 +656,10 @@ class PreprocessingConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		if not self.strategy:
-			raise ValueError("Strategia di preprocessing non definita.")
-
-		if self.strategy not in ["MinMax", "Log1p"]:
+		if self.strategy not in ["Identity", "MinMax", "Log1p"]:
 			raise NotImplementedError(
 				f"Strategia di preprocessing non supportata: {self.strategy}\n"
-				"Strategie disponibili: ['MinMax', 'Log1p']."
+				"Strategie disponibili: ['Identity', 'MinMax', 'Log1p']."
 			)
 
 		# end
@@ -1607,12 +1604,16 @@ class FlagsConfig:
 	save_output: bool
 	""" Whether to save optional outputs and the final CV/holdout summary. Config/log and training checkpoint artifacts remain independent of this flag. """
 
+	allow_artifact_rebuild: bool
+	""" In evaluation mode, whether to allow rebuilding missing artifacts (scaler, split_indices, labels_map) instead of raising FileNotFoundError. """
+
 	@classmethod
 	def from_defaults(cls) -> "FlagsConfig":
 		return cls(
 			debug= False,
 			debug_cycle= False,
 			save_output= True,
+			allow_artifact_rebuild= True,
 		)
 
 		# end
@@ -1627,9 +1628,12 @@ class FlagsConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		for name in ("debug", "debug_cycle", "save_output"):
-			if type(getattr(self, name)) is not bool:
-				raise ValueError(f"'{name}' deve essere un booleano.")
+		for field in fields(self):
+			actual_type = type(getattr(self, field.name))
+			if actual_type is not bool:
+				raise ValueError(
+					f"Errore nell'istanziazione di FlagsConfig sul valore di '{field.name}': \n"
+					f"Atteso: bool. Ricevuto: {actual_type}")
 
 		# end
 
@@ -1638,6 +1642,7 @@ class FlagsConfig:
 			f"Print debug? {self.debug}",
 			f"Print debug in traffic converter? {self.debug_cycle}",
 			f"Save output? {self.save_output}",
+			f"Allow artifact rebuild? {self.allow_artifact_rebuild}",
 		])
 
 		# end
@@ -2567,8 +2572,13 @@ class RuntimeConfig:
 
 		# end
 
+	@property
+	def is_diagnostic(self) -> bool:
+		""" True quando l'esecuzione è in modalità diagnostica (ispezione di flussi specifici). """
+		return self.launch.flows_to_inspect is not None
+
 	def __post_init__(self) -> None:
-		if self.launch.flows_to_inspect is not None:
+		if self.is_diagnostic:
 			object.__setattr__(self.flags, "debug", True)
 			object.__setattr__(self.flags, "debug_cycle", True)
 
