@@ -49,7 +49,7 @@ from Source.utils import \
 	custom_tqdm
 
 #	########################################################################	#
-#	Helper per la costruzione dei percorsi delle rappresentazioni in cache.
+#	Helper per la gestione delle rappresentazioni in cache.
 
 def _build_cache_paths(sc: SessionConfig, rc: RuntimeConfig) -> tuple[Path, Path, Path, Path]:
 	"""Costruisce i percorsi per la sorgente originale e per la cache condivisa.
@@ -153,6 +153,85 @@ def _build_cache_paths(sc: SessionConfig, rc: RuntimeConfig) -> tuple[Path, Path
 	)
 
 	return pickle_path, meta_path, packets_path, histograms_path
+
+	# end
+
+def _load_cached_representation(
+		path: Path,
+		kind: str,
+		expected_flow_ids: np.ndarray,
+	) -> np.ndarray:
+	"""Carica una rappresentazione grezza dalla cache `.npz` verificandone la coerenza con `metadata.csv`.
+
+	Args:
+		path (Path): Percorso del file `.npz` della rappresentazione.
+		kind (str): Nome della rappresentazione (`'packets'` o `'histograms'`).
+		expected_flow_ids (np.ndarray): Vettore 1D di `FlowID` attesi da `metadata.csv`.
+
+	Raises:
+		ValueError: Se manca la chiave `'flow_ids'`, se i `FlowID` non coincidono con `metadata.csv` o se le lunghezze non sono allineate.
+
+	Returns:
+		np.ndarray: Array `float32` della rappresentazione caricata.
+	"""
+
+	with np.load(path, allow_pickle=False) as archive:
+		if "flow_ids" not in archive:
+			raise ValueError(
+				f"Errore di coerenza nella cache '{kind}': \n"
+				"Chiave 'flow_ids' mancante. Rigenera la cache per garantire la coerenza con 'metadata.csv'."
+			)
+
+		# Questo controllo permette di rilevare:
+		# Permutazioni / riordinamenti silenziosi (es. stesso numero di righe, ma flussi in ordine diverso rispetto a metadata.csv);
+		# Sostituzioni di popolazione con stessa cardinalità (es. un file packets.npz o histograms.npz che produce per caso lo stesso numero di flussi validi);
+		# Errori parziali quando metadata.csv esiste già e uno dei .npz è stato rigenerato separatamente in un secondo momento.
+		cached_flow_ids = archive["flow_ids"].astype(np.int64, copy=False)
+		if not np.array_equal(cached_flow_ids, expected_flow_ids):
+			raise ValueError(
+				f"Errore di coerenza nella cache '{kind}': \n"
+				"I 'FlowID' salvati nell'archivio non coincidono con 'metadata.csv'."
+			)
+
+		cached_data = archive["data"].astype(np.float32, copy=False)
+		if len(cached_data) != len(cached_flow_ids):
+			raise ValueError(
+				f"Errore di coerenza nella cache '{kind}': \n"
+				f"Numero di campioni ({len(cached_data)}) non allineato con i FlowID salvati in cache ({len(cached_flow_ids)})."
+			)
+
+		# end with 'archive'
+
+	print(f"\nCaricata cache '{kind}' (shape={cached_data.shape}) da: {path}")
+	return cached_data
+
+	# end
+
+def _save_cached_representation(
+		path: Path,
+		kind: str,
+		data: np.ndarray,
+		flow_ids: np.ndarray,
+	) -> None:
+	"""Salva in modo atomico una rappresentazione grezza e i relativi `FlowID` in un archivio `.npz`.
+
+	Args:
+		path (Path): Percorso di destinazione dell'archivio `.npz`.
+		kind (str): Nome della rappresentazione (`'packets'` o `'histograms'`).
+		data (np.ndarray): Array dei campioni della rappresentazione.
+		flow_ids (np.ndarray): Vettore 1D di `FlowID` (`int64`) allineati ai campioni.
+	"""
+
+	atomic_write(
+		path,
+		lambda stream: np.savez_compressed(
+			stream,
+			data=data,
+			flow_ids=flow_ids,
+		),
+	)
+
+	print(f"\nSalvata cache '{kind}' (shape={data.shape}) in: {path}")
 
 	# end
 
@@ -861,21 +940,26 @@ def build_scaler(
 	(`histograms`) adatta un unico scaler globale (`n_features = 1`) così da
 	preservare la geometria 2D e le proporzioni relative tra i bin.
 
+	In modalità valutazione (`exec_mode_train=False`), lo scaler viene letto da
+	`fold_scaler_path`. Se il file manca, viene sollevato `FileNotFoundError` a meno
+	che `rc.flags.allow_artifact_rebuild` sia `True`: solo in quel caso lo scaler
+	viene rigenerato dai dati correnti e salvato in `save_path` (se valorizzato e
+	non in modalità diagnostica), senza sovrascrivere il checkpoint originale.
+
 	Args:
 		X_train (np.ndarray): Array dei campioni di training per la rappresentazione del branch.
-		lengths_train (np.ndarray | None): Lunghezze valide per ciascun campione di training (None per 'histograms').
-		fold_scaler_path (Path): Percorso dello scaler del branch nel fold corrente (es. fold0/scaler_<branch>.pkl).
-		save_path (Path | None): Percorso in cui salvare lo scaler se rigenerato in modalità valutazione.
+		lengths_train (np.ndarray | None): Lunghezze valide per ciascun campione di training (`None` per `'histograms'`).
+		fold_scaler_path (Path): Percorso dello scaler del branch nel fold corrente (es. `fold0/scaler_<branch>.pkl`).
+		save_path (Path | None): Percorso in cui salvare lo scaler se rigenerato esplicitamente in modalità valutazione.
 		preprocessing (PreprocessingConfig): Configurazione di preprocessing specifica del branch.
 		rc (RuntimeConfig): Configurazione dei parametri di runtime per l'esperimento corrente.
 
 	Raises:
-		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata.
-		ValueError: Se lo scaler caricato non è compatibile con il numero di feature del training set.
-		ValueError: Se la strategia è `Log1p` e i dati di training contengono valori `<= -1`.
+		FileNotFoundError: In modalità valutazione, se lo scaler del checkpoint non è presente e `rc.flags.allow_artifact_rebuild` è `False`.
+		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata, non è compatibile con il numero di feature del training set, o se la strategia è `Log1p` e i dati di training contengono valori `<= -1`.
 
 	Returns:
-		Scaler adattato sui dati di training del branch.
+		Scaler adattato sui dati di training del branch (`MinMaxScaler` o `FunctionTransformer`).
 	"""
 
 	#	----------------------------------------------------------------	#
@@ -957,7 +1041,7 @@ def build_scaler(
 			)
 
 	#	----------------------------------------------------------------	#
-	#	Per la modalità di addestramento (o fallback in valutazione se assente):
+	#	Per la modalità di addestramento (o rigenerazione esplicita in valutazione con allow_artifact_rebuild=True):
 	#	Crea e adatta lo scaler sui dati del training set corrente.
 
 	if scaler is None:
@@ -1168,30 +1252,30 @@ def _validate_lengths(
 	# end
 
 class TrafficDataset(Dataset):
-	"""Dataset di traffico mobile con feature ed etichette memorizzate in CPU. Verifica gli array di feature e etichette, li converte in tensori mantenuti sulla CPU e applica, se indicata, una trasformazione a ciascun campione.
-	
+	"""Dataset di traffico mobile con feature ed etichette memorizzate in CPU. Verifica gli array di feature, etichette, metadati ed eventuali lunghezze valide, li converte in tensori mantenuti sulla CPU e applica, se indicata, una trasformazione a ciascun campione.
+
 	## Note \n
 	- Il trasferimento sul device viene gestito nel loop di esecuzione. Inoltre, si lascia al `DataLoader` la costruzione dei batch e la gestione del memory pinning, ottimizzando così le prestazioni complessive.
 
 	Args:
-		X_raw (np.ndarray): Array delle feature dei campioni.
-		y_raw (np.ndarray): Array delle etichette corrispondenti ai campioni.
-		lengths (np.ndarray | None): Array delle lunghezze dei campioni, se applicabile.
+		X_raw (np.ndarray): Array delle feature dei campioni (già preprocessate).
+		y_raw (np.ndarray): Vettore 1D di etichette intere corrispondenti ai campioni.
+		metadata (pd.DataFrame): Tabella dei metadati allineata ai campioni (`FlowID`, `DatasetID`, `Label`, `RealPackets`).
+		lengths (np.ndarray | None): Vettore 1D intero delle lunghezze reali dei campioni (`1 <= L_i <= max_length`), oppure `None` se non applicabile.
 		num_classes (int): Numero di classi presenti nel dataset.
-		dtype (torch.dtype): Tipo di dato dei tensori delle feature.
-		transform (callable, optional): Funzione di trasformazione da applicare ai campioni.
+		dtype (torch.dtype): Tipo di dato dei tensori delle feature (`torch.float32` o `torch.float64`).
+		transform (callable, optional): Funzione di trasformazione da applicare ai singoli campioni in `__getitem__`. Defaults to None.
 
 	Raises:
-		TypeError: Se i parametri di input non sono del tipo corretto.
-		ValueError: Se i vettori in input non sono compatibili tra loro.
+		TypeError: Se i parametri di input non sono del tipo o dtype atteso (incluso `transform` non callable).
+		ValueError: Se le lunghezze di feature, etichette, metadati o `lengths` risultano disallineate o fuori intervallo.
 	"""
 
 	def __init__(
 			self,
-			X_raw: np.ndarray, y_raw: np.ndarray, metadata: np.ndarray,
+			X_raw: np.ndarray, y_raw: np.ndarray, metadata: pd.DataFrame,
 			lengths: np.ndarray | None,
-			num_classes: int,
-			dtype: torch.dtype,
+			num_classes: int, dtype: torch.dtype,
 			transform=None,
 		):
 
@@ -1287,6 +1371,18 @@ class MultimodalTrafficDataset(Dataset):
 	Per compatibilità con il `default_collate` di PyTorch, `__getitem__` restituisce:
 	- `(inputs_dict, y)` se nessun branch utilizza `lengths`;
 	- `(inputs_dict, y, lengths_dict)` se almeno un branch utilizza `lengths`, includendo in `lengths_dict` solo i branch con lunghezze valorizzate.
+
+	Args:
+		inputs_by_branch (dict[str, np.ndarray]): Dizionario non vuoto `{branch.name: X_branch}` con gli array float già preprocessati di ciascun branch.
+		y_raw (np.ndarray): Vettore 1D di etichette intere condivise tra tutti i branch.
+		metadata (pd.DataFrame): Tabella dei metadati condivisa e allineata ai campioni (`FlowID`, `DatasetID`, `Label`, `RealPackets`).
+		lengths_by_branch (dict[str, np.ndarray | None]): Dizionario `{branch.name: lengths}` contenente le lunghezze reali 1D intere dei branch sequenziali (o `None` per branch che non le usano).
+		num_classes (int): Numero di classi presenti nel dataset.
+		dtype (torch.dtype): Tipo di dato dei tensori delle feature (`torch.float32` o `torch.float64`).
+
+	Raises:
+		TypeError: Se `inputs_by_branch` o `lengths_by_branch` non sono dizionari validi, se un branch contiene un array non NumPy o non float, o se etichette, metadati, lunghezze o `dtype` non rispettano i tipi attesi.
+		ValueError: Se `lengths_by_branch` contiene chiavi assenti in `inputs_by_branch`, se il numero di campioni è disallineato tra branch/etichette/metadati/lunghezze, o se etichette o lunghezze sono fuori intervallo.
 	"""
 
 	def __init__(
@@ -1474,7 +1570,8 @@ def load_or_build_representations(
 	#	----------------------------------------------------------------	#
 	#   Tentativo di caricamento dalla cache esistente.
 
-	# La lettura automatica dei tipi può produrre differenze tra la prima esecuzione, che utilizza direttamente i metadati generati, e le esecuzioni successive, che li ricaricano dal CSV. Per etichette applicative testuali il problema potrebbe non manifestarsi, ma potrebbe comunque essere necessario specifare esplicitamente una politica di serializzazione.
+	# La lettura automatica dei tipi può produrre differenze tra la prima esecuzione, che utilizza direttamente i metadati generati, e le esecuzioni successive, che li ricaricano dal CSV.
+	# Per etichette applicative testuali il problema potrebbe non manifestarsi, ma si specifica la politica di tipizzazione esplicitamente per garantire equivalenza tra prima generazione e rilettura da CSV.
 	metadata = \
 		pd.read_csv(
 			meta_path,
@@ -1502,60 +1599,14 @@ def load_or_build_representations(
 		expected_flow_ids = metadata["FlowID"].to_numpy(dtype=np.int64)
 
 		if sc.model.uses_packets and packets_path.is_file():
-			with np.load(packets_path, allow_pickle=False) as archive:
-				
-				if "flow_ids" not in archive:
-					raise ValueError(
-						"Errore di coerenza nella cache 'packets': \n"
-						"Chiave 'flow_ids' mancante. Rigenera la cache per garantire la coerenza con 'metadata.csv'."
-					)
-
-				# Questo controllo permette di rilevare:
-				# Permutazioni / riordinamenti silenziosi (es. stesso numero di righe, ma flussi in ordine diverso rispetto a metadata.csv);
-				# Sostituzioni di popolazione con stessa cardinalità (es. un file packets.npz o histograms.npz che produce per caso lo stesso numero di flussi validi);
-				# Errori parziali quando metadata.csv esiste già e uno dei .npz è stato rigenerato separatamente in un secondo momento.
-				cached_flow_ids = archive["flow_ids"].astype(np.int64, copy=False)
-				if not np.array_equal(cached_flow_ids, expected_flow_ids):
-					raise ValueError(
-						"Errore di coerenza nella cache 'packets': \n"
-						"I 'FlowID' salvati nell'archivio non coincidono con 'metadata.csv'."
-					)
-
-				if len(archive["data"]) != len(cached_flow_ids):
-					raise ValueError(
-						"Errore di coerenza nella cache 'packets': \n"
-						f"Numero di campioni ({len(archive['data'])}) non allineato con i FlowID salvati in cache ({len(cached_flow_ids)})."
-					)
-
-				raw_inputs["packets"] = archive["data"].astype(np.float32, copy=False)
-
-			print(f"\nCaricata cache 'packets' (shape={raw_inputs['packets'].shape}) da: {packets_path}")
+			raw_inputs["packets"] = _load_cached_representation(
+				packets_path, "packets", expected_flow_ids
+			)
 
 		if sc.model.uses_histograms and histograms_path.is_file():
-			with np.load(histograms_path, allow_pickle=False) as archive:
-
-				if "flow_ids" not in archive:
-					raise ValueError(
-						"Errore di coerenza nella cache 'histograms': \n"
-						"Chiave 'flow_ids' mancante. Rigenera la cache per garantire la coerenza con 'metadata.csv'."
-					)
-
-				cached_flow_ids = archive["flow_ids"].astype(np.int64, copy=False)
-				if not np.array_equal(cached_flow_ids, expected_flow_ids):
-					raise ValueError(
-						"Errore di coerenza nella cache 'histograms': \n"
-						"I 'FlowID' salvati nell'archivio non coincidono con 'metadata.csv'."
-					)
-
-				if len(archive["data"]) != len(cached_flow_ids):
-					raise ValueError(
-						"Errore di coerenza nella cache 'histograms': \n"
-						f"Numero di campioni ({len(archive['data'])}) non allineato con i FlowID salvati in cache ({len(cached_flow_ids)})."
-					)
-
-				raw_inputs["histograms"] = archive["data"].astype(np.float32, copy=False)
-
-			print(f"\nCaricata cache 'histograms' (shape={raw_inputs['histograms'].shape}) da: {histograms_path}")
+			raw_inputs["histograms"] = _load_cached_representation(
+				histograms_path, "histograms", expected_flow_ids
+			)
 
 		# Controllo di coerenza tra la lunghezza di metadata e ciascuna vista caricata.
 		# Protegge solo da un cambio nel numero di flussi.
@@ -1624,35 +1675,15 @@ def load_or_build_representations(
 
 		if need_packets:
 			raw_inputs["packets"] = generated["packets"]
-
-			atomic_write(
-				packets_path,
-				lambda stream: np.savez_compressed(
-					stream,
-					data=raw_inputs["packets"],
-					flow_ids= flow_ids_array,
-				),
+			_save_cached_representation(
+				packets_path, "packets", raw_inputs["packets"], flow_ids_array
 			)
-
-			print(f"\nSalvata cache 'packets' (shape={raw_inputs['packets'].shape}) in: {packets_path}")
-
-			# end if need_packets
 
 		if need_histograms:
 			raw_inputs["histograms"] = generated["histograms"]
-
-			atomic_write(
-				histograms_path,
-				lambda stream: np.savez_compressed(
-					stream,
-					data= raw_inputs["histograms"],
-					flow_ids= flow_ids_array
-				)
+			_save_cached_representation(
+				histograms_path, "histograms", raw_inputs["histograms"], flow_ids_array
 			)
-
-			print(f"\nSalvata cache 'histograms' (shape={raw_inputs['histograms'].shape}) in: {histograms_path}")
-
-			# end if need_histograms
 
 	#	----------------------------------------------------------------	#
 	#	Ritorno delle rappresentazioni richieste e dei metadati condivisi.
@@ -2199,7 +2230,7 @@ def prepare_data_pipeline(
 	}
 
 	# Generazione degli split esterni condivisi da tutti i branch.
-	folds = split_dataset(y_encoded, sc, rc)
+	folds = split_dataset(y_encoded, sc.kfold, rc.launch.random_seed)
 
 	#	-----------------------------------------------------------------	#
 	#	Funzione per la preparazione del singolo fold.
@@ -2217,7 +2248,7 @@ def prepare_data_pipeline(
 
 		# Calcolo degli indici di suddivisione del dataset in Train / Val / Test.
 		non_test, test = folds[fold_index]
-		train, val = split_train_val(non_test, y_encoded[non_test], sc, rc)
+		train, val = split_train_val(non_test, y_encoded[non_test], sc.kfold, rc.launch.random_seed)
 		indices = {
 			name: check_integer_array(values, y_encoded.size, name)
 			for name, values in (("train", train), ("val", val), ("test", test))
