@@ -803,6 +803,113 @@ class TrafficDatasetTests(unittest.TestCase):
 
         # end
 
+    #   -----------------------------------------------------------------   #
+    #   TEST 23
+    #   Preprocessing senza maschera: scaler con shape errata ma stesso numero di elementi.
+    #   Risultato atteso: ValueError prima del reshape, per packets e histograms.
+
+    def test_preprocessing_rejects_wrong_shape_before_reshape(self):
+        class WrongShapeScaler:
+            def transform(self, rows):
+                return rows.reshape(2, 6)
+
+        preprocessing = PreprocessingConfig(strategy="MinMax", apply_length_mask=False)
+        for shape in ((1, 3, 4), (1, 1, 3, 4)):
+            with self.subTest(shape=shape):
+                X = np.arange(12, dtype=np.float32).reshape(shape)
+                with self.assertRaisesRegex(ValueError, "Lo scaler deve preservare la shape"):
+                    td.apply_data_preprocessing(X, WrongShapeScaler(), None, preprocessing)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 24
+    #   Preprocessing con maschera: lo scaler restituisce una sola riga replicabile.
+    #   Risultato atteso: ValueError prima che NumPy possa replicare la riga.
+
+    def test_preprocessing_rejects_broadcastable_shape_with_mask(self):
+        class SingleRowScaler:
+            def transform(self, rows):
+                return rows[:1]
+
+        preprocessing = PreprocessingConfig(strategy="MinMax", apply_length_mask=True)
+        X = np.arange(12, dtype=np.float32).reshape(2, 3, 2)
+        lengths = np.array([2, 1], dtype=np.int64)
+        with self.assertRaisesRegex(ValueError, "Lo scaler deve preservare la shape"):
+            td.apply_data_preprocessing(X, SingleRowScaler(), lengths, preprocessing)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 25
+    #   Preprocessing con scaler che preserva la shape, con e senza maschera.
+    #   Risultato atteso: shape invariata, valori trasformati e padding azzerato solo con maschera.
+
+    def test_preprocessing_preserves_shape_and_values(self):
+        class IncrementScaler:
+            def transform(self, rows):
+                return rows + 1
+
+        packets = np.arange(12, dtype=np.float32).reshape(2, 3, 2)
+        histograms = packets.reshape(2, 1, 3, 2)
+        lengths = np.array([2, 1], dtype=np.int64)
+        masked_expected = packets + 1
+        masked_expected[0, 2:] = 0
+        masked_expected[1, 1:] = 0
+        for label, X, lens, expected in (
+            ("packets", packets, None, packets + 1),
+            ("histograms", histograms, None, histograms + 1),
+            ("masked_packets", packets, lengths, masked_expected),
+        ):
+            with self.subTest(case=label):
+                preprocessing = PreprocessingConfig(strategy="MinMax", apply_length_mask=lens is not None)
+                result = td.apply_data_preprocessing(X, IncrementScaler(), lens, preprocessing)
+                self.assertEqual(result.shape, X.shape)
+                np.testing.assert_array_equal(result, expected)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 26
+    #   Cache di training: due branch con preprocessing identico riusano gli array NumPy.
+    #   Risultato atteso: un preprocessing per split; array condivisi e non scrivibili prima della conversione a tensore, con batch ancora leggibili.
+
+    def test_training_reuses_read_only_preprocessed_arrays(self):
+        rc = self.make_rc()
+        sc = self.make_sc([
+            self.branch_packets("first", unimodal=False),
+            self.branch_packets("second", unimodal=False),
+        ])
+        _, _, _, prep = td.prepare_data_pipeline(
+            self.labels_map_path, None, torch.device("cpu"), torch.float64, sc, rc
+        )
+        real_dataset = td.MultimodalTrafficDataset
+        split_arrays = []
+
+        def inspect_dataset(inputs_by_branch, *args, **kwargs):
+            first = inputs_by_branch["first"]
+            self.assertIs(first, inputs_by_branch["second"])
+            self.assertFalse(first.flags.writeable)
+            with self.assertRaises(ValueError):
+                first.flat[0] = 123.0
+            split_arrays.append(first)
+            return real_dataset(inputs_by_branch, *args, **kwargs)
+
+        with patch.object(td, "MultimodalTrafficDataset", side_effect=inspect_dataset), patch.object(
+            td, "apply_data_preprocessing", wraps=td.apply_data_preprocessing
+        ) as preprocess:
+            _, loaders = prep(0, self.fold_dir)
+
+        self.assertEqual(preprocess.call_count, 3)
+        self.assertEqual(len(split_arrays), 3)
+        self.assertEqual(len({id(array) for array in split_arrays}), 3)
+        for label, loader in zip(("train", "val", "test"), loaders):
+            with self.subTest(split=label):
+                inputs, _, _ = next(iter(loader))
+                torch.testing.assert_close(inputs["first"], inputs["second"])
+
+        # end
+
     # end class TrafficDatasetTests
 
 #   ####################################################################    #

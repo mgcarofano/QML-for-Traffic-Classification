@@ -5,6 +5,9 @@
     ---
 
     Questo modulo contiene le funzioni per l'addestramento e la valutazione dei modelli.
+
+    **Contratto di immutabilità degli input:** \n
+    Durante l'addestramento e la valutazione, i tensori di input ricevuti dal `DataLoader` devono essere trattati come di sola lettura: né il loop né il `forward()` del modello devono modificarli in-place. Questo vincolo preserva l'integrità dei dati in presenza di buffer condivisi tra branch con la stessa configurazione di preprocessing.
 """
 
 #   ####################################################################    #

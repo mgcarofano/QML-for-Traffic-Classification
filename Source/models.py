@@ -8,6 +8,9 @@
 
 	I componenti comuni sono organizzati in blocchi riutilizzabili per ridurre la duplicazione del codice e separare l'estrazione delle feature, l'elaborazione quantistica e la classificazione.
 
+	**Contratto di immutabilità degli input:** \n
+	Il metodo `forward()` di ogni architettura (e dei relativi blocchi interni) deve trattare i tensori di input `x` ricevuti dal `DataLoader` come di sola lettura e non deve applicarvi modifiche in-place (es. `add_()`, `zero_()`, assegnazioni dirette su viste/slice). Questo vincolo garantisce l'assenza di interferenze tra branch differenti che, in presenza di configurazioni di preprocessing identiche, possono condividere in memoria lo stesso buffer preprocessato.
+
 	La preparazione dei dati, la configurazione degli esperimenti e i cicli di addestramento e valutazione restano esterni al modulo. La scelta del dispositivo di calcolo, della precisione numerica e dei seed globali è demandata al codice chiamante.
 """
 
@@ -122,77 +125,62 @@ def swap_groupnorm_to_batchnorm(model: nn.Module, weights: dict) -> list[str]:
 
 	# end
 
-def select_model_legacy(
-		model_name: str,
-		n_features: int, n_packets: int, num_classes: int,
-		n_layers: int, n_qubits: int, n_shots: int, dev_name: str,
-		random_seed: int
-	):
-	"""Seleziona e restituisce il modello specificato.
+def check_model_compatibility(model, weights):
+	"""Controlla la compatibilità tra il modello corrente e i pesi caricati da un checkpoint.
 
 	Args:
-		model_name (str): Nome del modello da selezionare.
-		n_features (int): Numero di feature per pacchetto.
-		n_packets (int): Numero di pacchetti nell'input.
-		num_classes (int): Numero di classi per la classificazione.
-		n_layers (int): Numero di layer nel circuito quantistico (se applicabile).
-		n_qubits (int): Numero di qubit nel circuito quantistico (se applicabile).
-		n_shots (int): Numero di ripetizioni per il circuito quantistico (se applicabile).
-		dev_name (str): Nome del dispositivo quantistico (se applicabile).
-		random_seed (int): Seed per la generazione casuale (se applicabile).
+		model (torch.nn.Module): Modello corrente.
+		weights (dict): Pesi salvati del modello.
 
 	Raises:
-		NotImplementedError: Se il modello specificato non è implementato.
-
-	Returns:
-		tuple: il modello selezionato.
+		RuntimeError: Se le shape dei pesi salvati non corrispondono a quelle del modello corrente.
 	"""
 
-	#   -----------------------------------------------------------------   #
-	#   Modelli quantistici.
+	#	################################################################	#
+	#	Inizializzazione
 
-	if model_name == "ampe_fixed_probs":
-		from Source.extra_models.quantum_models import AmpeDenseModel as QModel
-		model = QModel(
-			n_features, n_packets, num_classes,
-			n_layers, n_qubits, n_shots,
-			random_seed, dev_name,
+	from torch import Tensor
+
+	current = model.state_dict()
+
+	missing = sorted(current.keys() - weights.keys())
+	unexpected = sorted(weights.keys() - current.keys())
+	invalid = sorted(key for key in weights if not isinstance(weights[key], Tensor))
+
+	mismatches = [
+		f'{key}: atteso {tuple(current[key].shape)}, ricevuto {tuple(weights[key].shape)}'
+		for key in sorted(current.keys() & weights.keys())
+		if isinstance(weights[key], Tensor) and current[key].shape != weights[key].shape
+	]
+
+	#	################################################################	#
+	#	Costruzione dell'elenco dei problemi di compatibilità
+
+	problems = []
+
+	for label, values in (
+		('Chiavi mancanti', missing),
+		('Chiavi inattese', unexpected),
+		('Valori non tensoriali', invalid),
+		('Shape diverse', mismatches)
+	):
+		if values:
+			problems.append(f'{label}:\n  ' + '\n  '.join(values))
+
+	if problems:
+		legacy_mode_str = "legacy" if getattr(model, "is_legacy", False) else "current"
+		raise RuntimeError(
+			f"Errore durante il caricamento del modello: {type(model).__name__} ({legacy_mode_str}) \n"
+			+ '\n'.join(problems)
 		)
 
-	elif model_name == "ange_probs":
-		from Source.extra_models.quantum_models import AngeDenseModel as QModel
-		model = QModel(
-			n_features, n_packets, num_classes,
-			n_layers, n_qubits, n_shots,
-			random_seed, dev_name,
-		)
-
-	#   -----------------------------------------------------------------   #
-	#   Modelli classici.
-
-	elif model_name == "traffic":
-		from Source.extra_models.classic_models import TrafficCNN as CModel
-		model = CModel(n_features, n_packets, num_classes)
-
-	elif model_name == "baseline":
-		from Source.extra_models.classic_models import CNNLSTMModel as CModel
-		model = CModel(n_features, n_packets, num_classes)
-
-	#   -----------------------------------------------------------------   #
-	#   Modello non riconosciuto.
-
-	else:
-		raise NotImplementedError(f"Modello non riconosciuto: {model_name}")
-
-	#   -----------------------------------------------------------------   #
-	#   Ritorno del modello selezionato.
-
-	return model
+	# Si può ritornare senza errori se non ci sono problemi di compatibilità.
+	return
 
 	# end
 
 #	####################################################################	#
-#	Funzioni di utilità
+#	Funzioni di inizializzazione e utilità
 
 @torch.no_grad()
 def weight_init(m: nn.Module) -> None:
@@ -261,60 +249,6 @@ def weight_init(m: nn.Module) -> None:
 
 	# end
 
-def check_model_compatibility(model, weights):
-	"""Controlla la compatibilità tra il modello corrente e i pesi caricati da un checkpoint.
-
-	Args:
-		model (torch.nn.Module): Modello corrente.
-		weights (dict): Pesi salvati del modello.
-
-	Raises:
-		RuntimeError: Se le shape dei pesi salvati non corrispondono a quelle del modello corrente.
-	"""
-
-	#	################################################################	#
-	#	Inizializzazione
-
-	from torch import Tensor
-
-	current = model.state_dict()
-
-	missing = sorted(current.keys() - weights.keys())
-	unexpected = sorted(weights.keys() - current.keys())
-	invalid = sorted(key for key in weights if not isinstance(weights[key], Tensor))
-
-	mismatches = [
-		f'{key}: atteso {tuple(current[key].shape)}, ricevuto {tuple(weights[key].shape)}'
-		for key in sorted(current.keys() & weights.keys())
-		if isinstance(weights[key], Tensor) and current[key].shape != weights[key].shape
-	]
-
-	#	################################################################	#
-	#	Costruzione dell'elenco dei problemi di compatibilità
-
-	problems = []
-
-	for label, values in (
-		('Chiavi mancanti', missing),
-		('Chiavi inattese', unexpected),
-		('Valori non tensoriali', invalid),
-		('Shape diverse', mismatches)
-	):
-		if values:
-			problems.append(f'{label}:\n  ' + '\n  '.join(values))
-
-	if problems:
-		legacy_mode_str = "legacy" if getattr(model, "is_legacy", False) else "current"
-		raise RuntimeError(
-			f"Errore durante il caricamento del modello: {type(model).__name__} ({legacy_mode_str}) \n"
-			+ '\n'.join(problems)
-		)
-
-	# Si può ritornare senza errori se non ci sono problemi di compatibilità.
-	return
-
-	# end
-
 def select_quantum_device(dev_name, n_qubits, random_seed):
 
 	if dev_name == "default.qubit":
@@ -361,8 +295,69 @@ def mask_rows(x, lengths):
 
 	# end
 
+def build_branches_dict(branches: dict[str, nn.Module]) -> nn.ModuleDict:
+	"""Costruisce un nn.ModuleDict verificando la validità delle chiavi e l'assenza di collisioni.
+
+	Controlla ogni nome prima dell'inserimento per evitare conflitti con i separatori di PyTorch ('.'), e attributi/metodi ereditati da nn.ModuleDict o nn.Module (es. 'training', 'forward', 'items', 'modules', 'state_dict'), inclusi eventuali attributi interni o futuri introdotti da PyTorch.
+
+	L'unicità dei nomi dei branch è già garantita a monte da ModelConfig (e dalla struttura stessa di `dict` in ingresso).
+
+	Args:
+		branches (dict[str, nn.Module]): Mappatura tra il nome univoco del branch e il relativo modulo PyTorch da registrare.
+
+	Raises:
+		ValueError: Se il nome di un branch contiene il carattere '.', non ammesso come chiave in nn.ModuleDict.
+		ValueError: Se il nome di un branch coincide con un attributo o metodo esistente di nn.ModuleDict o nn.Module.
+
+	Returns:
+		nn.ModuleDict: Dizionario di moduli PyTorch popolato in sicurezza.
+	"""
+
+	branch_dict = nn.ModuleDict()
+
+	for name, module in branches.items():
+		if "." in name:
+			raise ValueError(
+				f"Nome branch '{name}' non valido per nn.ModuleDict: non può contenere '.'."
+			)
+
+		if hasattr(branch_dict, name):
+			raise ValueError(
+				"Collisione di nomi in nn.ModuleDict: "
+				f"'{name}' coincide con un attributo o metodo esistente di nn.ModuleDict/nn.Module."
+			)
+
+		branch_dict[name] = module
+
+	return branch_dict
+
+	# end
+
 #	####################################################################	#
 #	Definizione delle classi base per i modelli
+
+AVAILABLE_INPUT_KINDS: frozenset[str] = frozenset({
+	"packets",
+	"histograms",
+})
+
+AVAILABLE_ENCODERS: frozenset[str] = frozenset({
+	"dense",
+	"cnn1d",
+	"cnn2d_lstm",
+	"resnet",
+})
+
+AVAILABLE_FEATURE_NORMALIZATIONS: frozenset[str] = frozenset({
+	"l2",
+	"layernorm",
+})
+
+AVAILABLE_SCHEDULERS: frozenset[str] = frozenset({
+	"one_cycle",
+	"linear",
+	"step"
+})
 
 class _BaseModel(nn.Module):
 	"""Base PyTorch con validazione dei metadati comuni."""
@@ -370,31 +365,64 @@ class _BaseModel(nn.Module):
 	is_legacy : bool = False
 	is_quantum : bool = False
 	apply_length_mask : bool = True
-	supported_inputs = frozenset({"packets", "histograms"})
-	supported_encoders = frozenset({"dense", "cnn1d", "cnn2d_lstm", "resnet", "room_shambles"})
 
-	def __init__(self, input_height, input_width, input_kind, num_classes, encoder_type):
+	supported_inputs : frozenset[str] = frozenset()
+	"""  """
+
+	encoder_type: str
+
+	def __init__(self, input_height, input_width, input_kind, num_classes):
 
 		super().__init__()
 
-		# Controllo già eseguito in configuration.py
-		# if input_kind not in self.supported_inputs:
-		# 	raise ValueError(
-		# 		f"Il modello {type(self).__name__} non supporta '{input_kind}'. \n"
-		# 		f"Input disponibili: {sorted(self.supported_inputs)}"
-		# 	)
-
-		if encoder_type not in self.supported_encoders:
+		if input_kind not in self.supported_inputs:
 			raise ValueError(
-				f"Encoder sconosciuto: {encoder_type}."
-				f"Opzioni disponibili: {sorted(self.supported_encoders)}"
+				f"L'architettura {type(self).__name__} non supporta '{input_kind}'. \n"
+				f"Rappresentazioni supportate: {sorted(self.supported_inputs)}"
 			)
 
 		self.input_height = input_height
 		self.input_width = input_width
 		self.num_classes = num_classes
 		self.input_kind = input_kind
-		self.encoder_type = encoder_type
+
+		# end
+
+	def __init_subclass__(self, **kwargs):
+		super().__init_subclass__(**kwargs)
+
+		# Le classi con prefisso '_' (e.g. base/intermedie) non devono superare i controlli dei modelli concreti, perché servono solo a condividere logica o metadati.
+		if self.__name__.startswith("_"):
+			return
+
+		supported_inputs = self.__dict__.get("supported_inputs")
+		if not isinstance(supported_inputs, frozenset) or not supported_inputs:
+			raise TypeError(
+				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
+				"Devi dichiarare esplicitamente 'supported_inputs' come frozenset non vuoto."
+			)
+
+		unknown_inputs = supported_inputs - AVAILABLE_INPUT_KINDS
+		if unknown_inputs:
+			raise ValueError(
+				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
+				f"Ricevuti valori per 'supported_inputs' non validi: {sorted(unknown_inputs, key=repr)}. \n"
+				f"Input disponibili: {sorted(AVAILABLE_INPUT_KINDS)}."
+			)
+
+		encoder_type = self.__dict__.get("encoder_type")
+		if not isinstance(encoder_type, str):
+			raise TypeError(
+				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
+				f"Devi dichiarare esplicitamente 'encoder_type' come stringa."
+			)
+
+		if encoder_type not in AVAILABLE_ENCODERS:
+			raise ValueError(
+				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
+				f"Ricevuto valore per 'encoder_type' non valido: {encoder_type!r}.\n"
+				f"Encoder disponibili: {sorted(AVAILABLE_ENCODERS)}"
+			)
 
 		# end
 
@@ -502,11 +530,8 @@ class _FeatureClassifier(_BaseModel):
 
 	# end class
 
-#	####################################################################	#
-#	Definizione di blocchi BatchNorm sicuri
-#	Consente l'utilizzo di batch normalization manuale quando il batch è troppo piccolo per evitare problemi di stima della media e della varianza.
-
 class _SafeBatchNorm1d(nn.BatchNorm1d):
+	""" Consente l'utilizzo di batch normalization manuale quando il batch è troppo piccolo per evitare problemi di stima della media e della varianza. """
 
 	def forward(self, x):
 
@@ -524,7 +549,7 @@ class _SafeBatchNorm1d(nn.BatchNorm1d):
 	# end class
 
 #	####################################################################	#
-#	Definizione degli estrattori di feature
+#	Definizione degli estrattori di features
 
 class _DenseFeatureExtractor(nn.Module):
 
@@ -807,7 +832,7 @@ class _ResNetFeatureExtractor(nn.Module):
 	# end class
 
 #	####################################################################	#
-#	Definizione del blocco di elaborazione quantistico
+#	Definizione dei blocchi di elaborazione quantistica
 
 class QuantumBlock(nn.Module):
 	"""Il blocco codifica un vettore classico in uno stato quantistico, applica un ansatz parametrico e restituisce le probabilità di misura sulla base computazionale, riscalate da un fattore apprendibile.
@@ -1017,16 +1042,17 @@ class AngleActivation(nn.Module):
 	# end class
 
 #	####################################################################	#
-#	Definizione dei modelli classici
+#	Definizione delle architetture classiche
 
 class TrafficCNN(_FeatureClassifier):
 	"""Baseline CNN1D. Supporta solo dataset di tipo Mirage."""
 
 	supported_inputs = frozenset({"packets"})
+	encoder_type = "cnn1d"
 
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnn1d")
+		super().__init__(input_height, input_width, input_kind, num_classes)
 
 		self.feature_extractor = _CNNLSTMFeatureExtractor(
 			self.input_height, self.input_width,
@@ -1047,9 +1073,12 @@ class TrafficCNN(_FeatureClassifier):
 class CNNLSTMModel(_FeatureClassifier):
 	"""Baseline CNN2D. Funziona sia per dataset di tipo Mirage sia per dataset di tipo FlowPic."""
 
+	supported_inputs = frozenset({"packets", "histograms"})
+	encoder_type = "cnn2d_lstm"
+
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="cnn2d_lstm")
+		super().__init__(input_height, input_width, input_kind, num_classes)
 
 		self.feature_extractor = _CNNLSTMFeatureExtractor(
 			self.input_height, self.input_width,
@@ -1070,9 +1099,12 @@ class CNNLSTMModel(_FeatureClassifier):
 class ResNetModel(_FeatureClassifier):
 	""" Classificatore per traffico di rete basato su backbone ResNet + Linear."""
 
+	supported_inputs = frozenset({"packets", "histograms"})
+	encoder_type = "resnet"
+
 	def __init__(self, input_height, input_width, input_kind, num_classes):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, encoder_type="resnet")
+		super().__init__(input_height, input_width, input_kind, num_classes)
 
 		self.feature_extractor = _ResNetFeatureExtractor()
 		self.input_adapter = nn.Identity()
@@ -1087,7 +1119,7 @@ class ResNetModel(_FeatureClassifier):
 	# end class
 
 #	####################################################################	#
-#	Definizione dei modelli quantistici
+#	Definizione delle architetture quantistiche
 
 class _QuantumModel(_FeatureClassifier):
 	"""Encoder classico -> proiezione -> QNN -> classificatore classico."""
@@ -1100,7 +1132,7 @@ class _QuantumModel(_FeatureClassifier):
 			random_seed, dev_name, diff_method,
 		):
 
-		super().__init__(input_height, input_width, input_kind, num_classes, self.encoder_type)
+		super().__init__(input_height, input_width, input_kind, num_classes)
 
 		if self.encoder_type == "dense":
 			pool_size = getattr(self, "flowpic_pool_size", None) if self.input_kind == "histograms" else None
@@ -1111,9 +1143,6 @@ class _QuantumModel(_FeatureClassifier):
 				if pool_size is not None \
 				else self.input_height * self.input_width
 
-		elif self.encoder_type == "cnn1d":
-			pass
-
 		elif self.encoder_type == "cnn2d_lstm":
 			self.feature_extractor = _CNNLSTMFeatureExtractor(
 				self.input_height, self.input_width,
@@ -1121,6 +1150,12 @@ class _QuantumModel(_FeatureClassifier):
 			)
 
 			feature_dim = self.feature_extractor.output_dim
+
+		else:
+			raise NotImplementedError(
+				f"Errore nella costruzione della classe modello '{type(self).__name__}': \n"
+				f"Encoder {self.encoder_type!r} non implementato in _QuantumModel."
+			)
 
 		block = QuantumBlock(
 			self.embedding,
@@ -1156,8 +1191,10 @@ class _QuantumModel(_FeatureClassifier):
 class AmpeDenseModel(_QuantumModel):
 	"""Flatten -> Linear -> Sigmoid -> Amplitude/QNN/probs -> Linear."""
 
-	embedding = "amplitude"
+	supported_inputs = frozenset({"packets", "histograms"})
 	encoder_type = "dense"
+
+	embedding = "amplitude"
 	input_activation = nn.Sigmoid
 
 	# end class
@@ -1165,8 +1202,10 @@ class AmpeDenseModel(_QuantumModel):
 class AmpeCNNLSTMModel(_QuantumModel):
 	"""CNNLSTM -> Linear -> Sigmoid -> Amplitude/QNN/probs -> Linear."""
 
-	embedding = "amplitude"
+	supported_inputs = frozenset({"packets", "histograms"})
 	encoder_type = "cnn2d_lstm"
+
+	embedding = "amplitude"
 	input_activation = nn.Sigmoid
 
 	# end class
@@ -1174,8 +1213,10 @@ class AmpeCNNLSTMModel(_QuantumModel):
 class AngeDenseModel(_QuantumModel):
 	"""Flatten -> Linear -> pi*tanh -> Angle(X)/QNN/probs -> Linear."""
 
-	embedding = "angle"
+	supported_inputs = frozenset({"packets", "histograms"})
 	encoder_type = "dense"
+
+	embedding = "angle"
 	input_activation = AngleActivation
 	flowpic_pool_size = None
 
@@ -1184,14 +1225,24 @@ class AngeDenseModel(_QuantumModel):
 class AngeCNNLSTMModel(_QuantumModel):
 	"""CNNLSTM -> Linear -> pi*tanh -> Angle(X)/QNN/probs -> Linear."""
 
-	embedding = "angle"
+	supported_inputs = frozenset({"packets", "histograms"})
 	encoder_type = "cnn2d_lstm"
+
+	embedding = "angle"
 	input_activation = AngleActivation
 
 	# end class
 
 #	####################################################################	#
-#	Selezione dinamica del modello
+#	Definizione delle architetture composte
+
+class MultimodalModel:
+	pass
+
+	# end class
+
+#	####################################################################	#
+#	Costruzione dei modelli
 
 MODEL_REGISTRY = {
 	"traffic": TrafficCNN,
@@ -1202,6 +1253,80 @@ MODEL_REGISTRY = {
 	"ange_probs": AngeDenseModel,
 	"hybrid_ange_probs": AngeCNNLSTMModel,
 }
+
+def select_model_legacy(
+		model_name: str,
+		n_features: int, n_packets: int, num_classes: int,
+		n_layers: int, n_qubits: int, n_shots: int, dev_name: str,
+		random_seed: int
+	):
+	"""Seleziona e restituisce il modello specificato.
+
+	Args:
+		model_name (str): Nome del modello da selezionare.
+		n_features (int): Numero di feature per pacchetto.
+		n_packets (int): Numero di pacchetti nell'input.
+		num_classes (int): Numero di classi per la classificazione.
+		n_layers (int): Numero di layer nel circuito quantistico (se applicabile).
+		n_qubits (int): Numero di qubit nel circuito quantistico (se applicabile).
+		n_shots (int): Numero di ripetizioni per il circuito quantistico (se applicabile).
+		dev_name (str): Nome del dispositivo quantistico (se applicabile).
+		random_seed (int): Seed per la generazione casuale (se applicabile).
+
+	Raises:
+		NotImplementedError: Se il modello specificato non è implementato.
+
+	Returns:
+		tuple: il modello selezionato.
+	"""
+
+	#   -----------------------------------------------------------------   #
+	#   Modelli quantistici.
+
+	if model_name == "ampe_fixed_probs":
+		from Source.extra_models.quantum_models import AmpeDenseModel as QModel
+		model = QModel(
+			n_features, n_packets, num_classes,
+			n_layers, n_qubits, n_shots,
+			random_seed, dev_name,
+		)
+
+	elif model_name == "ange_probs":
+		from Source.extra_models.quantum_models import AngeDenseModel as QModel
+		model = QModel(
+			n_features, n_packets, num_classes,
+			n_layers, n_qubits, n_shots,
+			random_seed, dev_name,
+		)
+
+	#   -----------------------------------------------------------------   #
+	#   Modelli classici.
+
+	elif model_name == "traffic":
+		from Source.extra_models.classic_models import TrafficCNN as CModel
+		model = CModel(n_features, n_packets, num_classes)
+
+	elif model_name == "baseline":
+		from Source.extra_models.classic_models import CNNLSTMModel as CModel
+		model = CModel(n_features, n_packets, num_classes)
+
+	#   -----------------------------------------------------------------   #
+	#   Modello non riconosciuto.
+
+	else:
+		raise NotImplementedError(f"Modello non riconosciuto: {model_name}")
+
+	#   -----------------------------------------------------------------   #
+	#   Ritorno del modello selezionato.
+
+	return model
+
+	# end
+
+def select_branch():
+	pass
+
+	# end
 
 def select_model(
 		num_classes: int,
@@ -1224,11 +1349,13 @@ def select_model(
 		nn.Module: Il modello selezionato.
 	"""
 
+	branch = sc.model.branch
+
 	try:
-		model_class : _BaseModel = MODEL_REGISTRY[sc.model.name]
+		model_class = MODEL_REGISTRY[branch.architecture]
 	except KeyError as exc:
 		raise NotImplementedError(
-			f'Modello {sc.model.name} non supportato.\n'
+			f'Modello {branch.architecture} non supportato.\n'
 			f'Modelli disponibili: {", ".join(tuple(MODEL_REGISTRY))}.') from exc
 
 	height, width = input_shape
@@ -1237,17 +1364,17 @@ def select_model(
 		input_height= height,
 		input_width= width,
 		num_classes= num_classes,
-		input_kind= sc.model.input_kind,
+		input_kind= branch.input_kind,
 	)
 
 	if model_class.is_quantum:
 		params.update(
 			random_seed= random_seed,
-			n_qubits= sc.model.quantum.n_qubits,
-			q_layers= sc.model.quantum.q_layers,
-			n_shots= sc.model.quantum.n_shots,
-			dev_name= sc.model.quantum.simulator,
-			diff_method= sc.model.quantum.diff_method,
+			n_qubits= branch.quantum.n_qubits,
+			q_layers= branch.quantum.q_layers,
+			n_shots= branch.quantum.n_shots,
+			dev_name= branch.quantum.simulator,
+			diff_method= branch.quantum.diff_method,
 		)
 
 	return model_class(**params)

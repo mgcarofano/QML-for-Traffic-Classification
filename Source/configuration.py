@@ -15,6 +15,10 @@ from argparse import ArgumentParser, Namespace, SUPPRESS, BooleanOptionalAction
 from typing import get_args, get_origin, get_type_hints
 
 from Source.models import MODEL_REGISTRY
+from Source.models import \
+	AVAILABLE_INPUT_KINDS, \
+	AVAILABLE_FEATURE_NORMALIZATIONS, \
+	AVAILABLE_SCHEDULERS
 from Source.utils import check_positive_int
 
 from math import isclose
@@ -23,8 +27,10 @@ import torch
 
 from pathlib import Path
 import json
+import keyword
 import platform
 import time
+import re
 
 #	####################################################################	#
 #	Funzioni di utilità per la lettura da CLI.
@@ -280,7 +286,25 @@ def _apply_cli(config, args: Namespace, prefix: str = ""):
 						args, name
 					)
 
-			# Si evita che il ramo generico elabori di nuovo quantum.
+			# Si evita che il ramo generico elabori di nuovo 'quantum'.
+			continue
+
+		#	------------------------------------------------------------	#
+		#	Gestione della sezione 'scheduler' (opzionale in FitConfig).
+
+		if isinstance(config, FitConfig) and field.name == "scheduler":
+			has_scheduler = any(key.startswith(name + ".") for key in vars(args))
+
+			if has_scheduler:
+				target_opt = changes.get("optimizer", config.optimizer)
+				base_sched = (
+					value
+					if value is not None
+					else SchedulerConfig.from_defaults(target_opt.learning_rate)
+				)
+
+				changes[field.name] = _apply_cli(base_sched, args, name)
+
 			continue
 
 		#	------------------------------------------------------------	#
@@ -862,7 +886,7 @@ class OptimizerConfig:
 @dataclass(frozen=True)
 class SchedulerConfig:
 	name: str
-	""" Selected scheduler for the learning rate. Default is "OneCycleSched". """
+	""" Selected scheduler for the learning rate. Default is "one_cycle". """
 
 	max_lr: float | None
 	""" Maximum learning rate for the OneCycleLR scheduler. If None, it will be automatically calculated based on the selected learning rate. """
@@ -879,7 +903,7 @@ class SchedulerConfig:
 	@classmethod
 	def from_defaults(cls, learning_rate: float) -> "SchedulerConfig":
 		return cls(
-			name= "OneCycleSched",
+			name= "one_cycle",
 			max_lr= learning_rate * 3,
 			start_factor= 0.1,
 			step_size= 5,
@@ -901,22 +925,23 @@ class SchedulerConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		if self.name not in ['OneCycleSched', 'LinearSched', 'StepSched', 'NoSched']:
-			raise NotImplementedError(
-				f"Tipo di scheduler non supportato: {self.name}. "
-				"Scheduler disponibili: ['OneCycleSched', 'LinearSched', 'StepSched', 'NoSched']."
+		if not isinstance(self.name, str) or self.name not in AVAILABLE_SCHEDULERS:
+			raise ValueError(
+				"Campo 'name' non valido in SchedulerConfig. \n"
+				f"Atteso uno tra {sorted(AVAILABLE_SCHEDULERS)} (usare scheduler=None in FitConfig per disabilitarlo). \n"
+				f"Ricevuto: '{self.name}'."
 			)
 
-		if self.name == "OneCycleSched" and (self.max_lr is None or self.max_lr <= 0):
-			raise ValueError("Il valore di 'max_lr' deve essere positivo per OneCycleSched.")
+		if self.name == "one_cycle" and (self.max_lr is None or self.max_lr <= 0):
+			raise ValueError("Il valore di 'max_lr' deve essere un float positivo per 'one_cycle'.")
 
 		if self.start_factor <= 0 or self.start_factor > 1:
 			raise ValueError("Il valore di start_factor deve essere compreso tra 0 e 1.")
 
 		object.__setattr__(self, "step_size", check_positive_int(
 			self.step_size,'step_size',
-			allow_none= self.name != "StepSched",
-			allow_zero= self.name != "StepSched"
+			allow_none= self.name != "step",
+			allow_zero= self.name != "step"
 		))
 
 		if self.gamma <= 0 or self.gamma > 1:
@@ -927,13 +952,13 @@ class SchedulerConfig:
 	def __repr__(self) -> str:
 		items = [f"Name: {self.name}"]
 
-		if self.name == "OneCycleSched":
+		if self.name == "one_cycle":
 			items.append(f"Max LR: {self.max_lr}")
 
-		elif self.name == "LinearSched":
+		elif self.name == "linear":
 			items.append(f"Start factor: {self.start_factor}")
 
-		elif self.name == "StepSched":
+		elif self.name == "step":
 			items.extend([
 				f"Step size: {self.step_size}",
 				f"Gamma: {self.gamma}",
@@ -1097,7 +1122,7 @@ class FitConfig:
 	optimizer: OptimizerConfig
 	""" Optimizer choice and its hyperparameters. """
 
-	scheduler: SchedulerConfig
+	scheduler: SchedulerConfig | None
 	""" Learning rate scheduler choice and its hyperparameters. """
 
 	loss: LossConfig
@@ -1105,31 +1130,41 @@ class FitConfig:
 
 	@classmethod
 	def from_defaults(cls) -> "FitConfig":
-		optimizer = OptimizerConfig.from_defaults()
-
 		return cls(
-			training=TrainingConfig.from_defaults(),
-			optimizer=optimizer,
-			scheduler=SchedulerConfig.from_defaults(optimizer.learning_rate),
-			loss=LossConfig.from_defaults(),
+			training= TrainingConfig.from_defaults(),
+			optimizer= OptimizerConfig.from_defaults(),
+			scheduler= None,
+			loss= LossConfig.from_defaults(),
 		)
 
 		# end
 
 	@classmethod
 	def from_args(cls, args: Namespace) -> "FitConfig":
+		has_scheduler = any(key.startswith("model.scheduler.") for key in vars(args))
+
 		return cls(
-			training=TrainingConfig.from_args(args),
-			optimizer=OptimizerConfig.from_args(args),
-			scheduler=SchedulerConfig.from_args(args),
-			loss=LossConfig.from_args(args),
+			training= TrainingConfig.from_args(args),
+			optimizer= OptimizerConfig.from_args(args),
+			scheduler= (
+				SchedulerConfig.from_args(args)
+				if has_scheduler
+				else None
+			),
+			loss= LossConfig.from_args(args),
 		)
 
 	def __repr__(self) -> str:
+		sched_repr = (
+			repr(self.scheduler)
+			if self.scheduler is not None
+			else _format_block("[SCHEDULER]", ["None"])
+		)
+
 		return _format_block("[FIT]", [
 			repr(self.training),
 			repr(self.optimizer),
-			repr(self.scheduler),
+			sched_repr,
 			repr(self.loss),
 		])
 
@@ -1222,14 +1257,27 @@ class BranchConfig:
 		if self.fit is not None and not isinstance(self.fit, FitConfig):
 			raise ValueError("Il campo 'fit' del branch deve essere un oggetto FitConfig o None.")
 
-		if self.input_kind not in ['packets', 'histograms']:
-			raise NotImplementedError(
-				f"Tipo di input '{self.input_kind}' non supportato. "
-				"Opzioni disponibili: ['packets', 'histograms']."
+		if \
+			not isinstance(self.input_kind, str) \
+			or self.input_kind not in AVAILABLE_INPUT_KINDS:
+			raise ValueError(
+				f"Rappresentazione '{self.input_kind}' non riconosciuta. "
+				f"Opzioni disponibili: {sorted(AVAILABLE_INPUT_KINDS)}"
 			)
 
-		if not isinstance(self.name, str) or not self.name.strip():
-			raise ValueError("Il campo 'name' del branch deve essere una stringa non vuota.")
+		if not isinstance(self.name, str):
+			raise ValueError(
+				"Campo 'name' del branch non valido. \n"
+				"Atteso: stringa. "
+				f"Ricevuto: type='{type(self.name).__name__}'"
+			)
+
+		if not re.fullmatch(r"^[A-Za-z][A-Za-z0-9_]*$", self.name) or keyword.iskeyword(self.name):
+			raise ValueError(
+				"Campo 'name' del branch non valido. \n"
+				"Atteso: identificativo ASCII privo di spazi o punti (lettera iniziale, poi lettere, cifre o underscore), escluse le parole chiave Python. \n"
+				f"Ricevuto: name='{self.name}'"
+			)
 
 		if not isinstance(self.architecture, str) or self.architecture not in MODEL_REGISTRY:
 			raise NotImplementedError(
@@ -1280,7 +1328,7 @@ class BranchConfig:
 
 @dataclass(frozen=True)
 class FusionConfig:
-	""" Descrive il componente del modello dedicato esclusivamente alla combinazione delle feature. """
+	""" Configura la strategia di fusione multimodale e l'eventuale fine-tuning. """
 
 	strategy: str
 	""" Strategy used to combine the feature vectors produced by the branches. Default is 'concat'. """
@@ -1291,8 +1339,8 @@ class FusionConfig:
 	dropout: float
 	""" Dropout probability applied after the hidden layer in the fusion head (must be in [0, 1)). Requires 'hidden_dim' to be set. """
 
-	normalize_features: bool
-	""" Whether to independently normalize each branch's feature vector before applying fusion strategy. """
+	feature_normalization: str | None
+	""" Strategy used to independently normalize each branch's feature vector before applying fusion strategy. """
 
 	fine_tuning: FitConfig | None
 	""" Configuration for the optional fine-tuning stage performed after joint multimodal training. During this stage, all branch encoders are frozen and only the fusion classifier is further trained on the latent features extracted from the branches. If None, no fine-tuning stage is executed. """
@@ -1303,7 +1351,7 @@ class FusionConfig:
 			strategy= "concat",
 			hidden_dim= None,
 			dropout= 0.0,
-			normalize_features= False,
+			feature_normalization= None,
 			fine_tuning= None
 		)
 
@@ -1339,6 +1387,16 @@ class FusionConfig:
 				f"Ricevuto: {self.dropout}"
 			)
 
+		if self.feature_normalization is not None:
+			if \
+				not isinstance(self.feature_normalization, str) \
+				or self.feature_normalization not in AVAILABLE_FEATURE_NORMALIZATIONS:
+				raise ValueError(
+					"Campo 'feature_normalization' non valido in FusionConfig. \n"
+					f"Atteso: None oppure uno tra {sorted(AVAILABLE_FEATURE_NORMALIZATIONS)}. \n"
+					f"Ricevuto: '{self.feature_normalization}' (type='{type(self.feature_normalization).__name__}')."
+				)
+
 		# end
 
 	def __repr__(self) -> str:
@@ -1352,7 +1410,8 @@ class FusionConfig:
 		else:
 			items.append("Head: Linear head")
 
-		items.append(f"Normalize features? {self.normalize_features}")
+		norm_str = self.feature_normalization if self.feature_normalization is not None else "None"
+		items.append(f"Feature normalization: {norm_str}")
 
 		if self.fine_tuning is not None:
 			items.append(_format_block(
@@ -2023,10 +2082,18 @@ class SessionConfig:
 						f"{sorted(missing_sections)}"
 					)
 
+				scheduler_dict = fit_dict["scheduler"]
+				if scheduler_dict is None:
+					scheduler = None
+				elif isinstance(scheduler_dict, dict):
+					scheduler = _instantiate(SchedulerConfig, scheduler_dict, f"{name}.scheduler")
+				else:
+					raise ValueError(f"La sezione '{name}.scheduler' deve essere un oggetto JSON o null.")
+
 				return FitConfig(
 					training= _instantiate(TrainingConfig, fit_dict["training"], f"{name}.training"),
 					optimizer= _instantiate(OptimizerConfig, fit_dict["optimizer"], f"{name}.optimizer"),
-					scheduler= _instantiate(SchedulerConfig, fit_dict["scheduler"], f"{name}.scheduler"),
+					scheduler= scheduler,
 					loss= _instantiate(LossConfig, fit_dict["loss"], f"{name}.loss"),
 				)
 
@@ -2039,14 +2106,27 @@ class SessionConfig:
 			# Recupera e convalida i dizionari JSON provenienti dalla configurazione in input.
 			training_dict = fit_dict.get("training", {})
 			optimizer_dict = fit_dict.get("optimizer", {})
-			scheduler_dict = fit_dict.get("scheduler", {})
 			loss_dict = fit_dict.get("loss", {})
 
-			if not all(isinstance(d, dict) for d in (training_dict, optimizer_dict, scheduler_dict, loss_dict)):
+			if not all(isinstance(d, dict) for d in (training_dict, optimizer_dict, loss_dict)):
 				raise ValueError(f"Le sotto-sezioni di '{name}' devono essere oggetti JSON.")
 
 			# Aggiorna i dizionari con gli eventuali override specificati.
+			# Gestione esplicita di 'optimizer':
 			optimizer = _apply_overrides(fit_defaults.optimizer, optimizer_dict, f"{name}.optimizer")
+
+			# Gestione esplicita di 'scheduler':
+			# omesso -> default (None), null -> None, dict -> SchedulerConfig.
+			if "scheduler" not in fit_dict or fit_dict["scheduler"] is None:
+				scheduler = None
+			elif isinstance(fit_dict["scheduler"], dict):
+				scheduler = _apply_overrides(
+					SchedulerConfig.from_defaults(optimizer.learning_rate),
+					fit_dict["scheduler"],
+					f"{name}.scheduler",
+				)
+			else:
+				raise ValueError(f"La sezione '{name}.scheduler' deve essere un oggetto JSON o null.")
 
 			# Ritorna l'istanza finale.
 			return FitConfig(
@@ -2058,11 +2138,7 @@ class SessionConfig:
 					f"{name}.training",
 				),
 				optimizer= optimizer,
-				scheduler= _apply_overrides(
-					SchedulerConfig.from_defaults(optimizer.learning_rate),
-					scheduler_dict,
-					f"{name}.scheduler",
-				),
+				scheduler= scheduler,
 				loss= _apply_overrides(fit_defaults.loss, loss_dict, f"{name}.loss"),
 			)
 

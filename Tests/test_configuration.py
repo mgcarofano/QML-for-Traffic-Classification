@@ -106,6 +106,7 @@ class ConfigurationTests(unittest.TestCase):
 
         self.assertEqual([b.name for b in sc.model.branches], ["first", "second", "third"])
         self.assertEqual({b.input_kind for b in sc.model.branches}, {"packets"})
+        self.assertEqual(sc.model.input_kinds, ("packets",))
         self.assertIs(sc.fit, sc.model.joint)
         self.assertEqual(sc.fit.training.batch_size, 64)
         self.assertIsNone(sc.model.fusion.fine_tuning)
@@ -335,7 +336,8 @@ class ConfigurationTests(unittest.TestCase):
     #   -----------------------------------------------------------------   #
     #   TEST 25
     #   Assenza di ricalcolo silenzioso dei default quando la CLI modifica epochs o learning_rate.
-    #   Risultato atteso: Successo (patience e max_lr mantengono i valori di default).
+    #   Risultato atteso: patience invariata; assegnare un valore al 'learning_rate' non attiva lo scheduler.
+    #   Nota: per la conservazione di un 'max_lr' esistente, vedi TEST 23 (valore esplicito nel JSON) o TEST 37 (valore derivato durante il caricamento del JSON).
 
     def test_cli_does_not_recompute_defaults(self):
         b = self.cli(
@@ -344,8 +346,10 @@ class ConfigurationTests(unittest.TestCase):
         ).model.branch
 
         base = c.BranchConfig.from_defaults()
+        self.assertEqual(b.fit.training.epochs, 80)
+        self.assertAlmostEqual(b.fit.optimizer.learning_rate, 0.002)
         self.assertEqual(b.fit.training.patience, base.fit.training.patience)
-        self.assertAlmostEqual(b.fit.scheduler.max_lr, base.fit.scheduler.max_lr)
+        self.assertIsNone(b.fit.scheduler)
 
         # end
 
@@ -535,6 +539,143 @@ class ConfigurationTests(unittest.TestCase):
         )
         self.assertEqual(restored, original)
         self.assertIs(restored.fit, restored.model.branch.fit)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 37
+    #   Derivazione di 'patience' e 'max_lr' da JSON parziale e successivi override da CLI.
+    #   Risultato atteso: 'patience' e 'max_lr' sono derivati dal JSON e restano invariati quando la CLI modifica solo 'epochs' e 'learning_rate'; cambiano soltanto se passati esplicitamente.
+
+    def test_partial_json_derives_defaults_before_cli_overrides(self):
+        branches = [{"fit": {
+            "training": {"epochs": 80},
+            "optimizer": {"learning_rate": 0.002},
+            "scheduler": {"name": "one_cycle"},
+        }}]
+        base = self.load(branches).fit
+        self.assertEqual(base.training.patience, 8)
+        self.assertAlmostEqual(base.scheduler.max_lr, 0.006)
+
+        flags = (
+            "--model.training.epochs", "40",
+            "--model.optimizer.learning_rate", "0.01",
+        )
+        fit = self.load(branches, *flags).fit
+        self.assertEqual((fit.training.epochs, fit.training.patience), (40, 8))
+        self.assertAlmostEqual(fit.optimizer.learning_rate, 0.01)
+        self.assertAlmostEqual(fit.scheduler.max_lr, 0.006)
+
+        fit = self.load(
+            branches, *flags,
+            "--model.training.patience", "12",
+            "--model.scheduler.max_lr", "0.03",
+        ).fit
+        self.assertEqual(fit.training.patience, 12)
+        self.assertAlmostEqual(fit.scheduler.max_lr, 0.03)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 38
+    #   Scheduler omesso o esplicitamente null nel JSON, con override CLI del learning rate.
+    #   Risultato atteso: lo scheduler resta disabilitato e viene preservato come null dopo il salvataggio e il ricaricamento dello snapshot.
+
+    def test_scheduler_omitted_or_null_stays_disabled(self):
+        for fit in ({}, {"scheduler": None}):
+            with self.subTest(fit=fit):
+                session = self.load(
+                    [{"fit": fit}], "--model.optimizer.learning_rate", "0.01"
+                )
+                self.assertIsNone(session.fit.scheduler)
+                snapshot = asdict(session)
+                self.assertIsNone(snapshot["model"]["branches"][0]["fit"]["scheduler"])
+                self.assertEqual(c.SessionConfig.from_json(self.write(snapshot)), session)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 39
+    #   Attivazione da CLI di uno scheduler assente, con e senza un JSON di partenza.
+    #   Risultato atteso: in entrambi i casi, 'max_lr' viene inizializzato a 0.03 a partire dal learning rate 0.01 impostato da CLI.
+
+    def test_cli_initializes_missing_scheduler(self):
+        flags = (
+            "--model.optimizer.learning_rate", "0.01",
+            "--model.scheduler.name", "one_cycle",
+        )
+        cases = (
+            ("cli_only", self.cli(*flags).fit, 0.03),
+            ("json_then_cli", self.load([{"fit": {"scheduler": None}}], *flags).fit, 0.03),
+        )
+
+        for label, fit, expected in cases:
+            with self.subTest(path=label):
+                self.assertEqual(fit.scheduler.name, "one_cycle")
+                self.assertAlmostEqual(fit.optimizer.learning_rate, 0.01)
+                self.assertAlmostEqual(fit.scheduler.max_lr, expected)
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 40
+    #   Validazione del campo 'scheduler.name' nel JSON parziale.
+    #   Risultato atteso: i nomi supportati sono accettati; i nomi precedenti e il valore null per 'scheduler.name' causano ValueError.
+
+    def test_scheduler_names(self):
+        for name in ("one_cycle", "linear", "step"):
+            with self.subTest(name=name):
+                fit = self.load([{"fit": {"scheduler": {"name": name}}}]).fit
+                self.assertEqual(fit.scheduler.name, name)
+        for name in ("NoSched", "OneCycleSched", "LinearSched", "StepSched", None):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                self.load([{"fit": {"scheduler": {"name": name}}}])
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 41
+    #   Validazione del campo 'name' dei branch nel JSON parziale.
+    #   Risultato atteso: i nomi non conformi causano ValueError; un identificativo valido come 'Header_2' viene accettato.
+
+    def test_invalid_branch_names(self):
+        for name in ("", " branch", "a.b", "a-b", "1branch", "_branch", "class", "caffè"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "name"):
+                self.load([{"name": name}])
+        self.assertEqual(self.load([{"name": "Header_2"}]).model.branch.name, "Header_2")
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 42
+    #   Validazione di 'input_kind' rispetto ai valori ammessi e all'architettura.
+    #   Risultato atteso: ValueError per una rappresentazione sconosciuta o non supportata dall'architettura selezionata.
+
+    def test_invalid_and_incompatible_input_kinds(self):
+        for kind in ("unknown", "histograms"):
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, kind):
+                self.load([{"architecture": "traffic", "input_kind": kind}])
+
+        # end
+
+    #   -----------------------------------------------------------------   #
+    #   TEST 43
+    #   Validazione e round-trip del campo 'fusion.feature_normalization'.
+    #   Risultato atteso: 'null', 'l2' e 'layernorm' sono accettati e preservati nello snapshot; i valori non ammessi e il vecchio campo 'normalize_features' causano ValueError.
+
+    def test_feature_normalization_schema(self):
+        branches = [{"name": "first"}, {"name": "second"}]
+        self.assertIsNone(self.load(branches).model.fusion.feature_normalization)
+        for value in (None, "l2", "layernorm"):
+            with self.subTest(value=value):
+                session = self.load(branches, fusion={"feature_normalization": value})
+                self.assertEqual(session.model.fusion.feature_normalization, value)
+                self.assertEqual(c.SessionConfig.from_json(self.write(asdict(session))), session)
+        for value in (True, "L2", "batchnorm"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "feature_normalization"):
+                self.load(branches, fusion={"feature_normalization": value})
+        with self.assertRaisesRegex(ValueError, "normalize_features"):
+            self.load(branches, fusion={"normalize_features": True})
 
         # end
 

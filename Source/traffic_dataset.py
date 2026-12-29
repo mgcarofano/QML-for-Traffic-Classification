@@ -8,6 +8,8 @@
 
 	Garantisce che tutti i branch del modello lavorino su un'unica popolazione di campioni e su un'unica suddivisione degli indici (train/validation/test), costruendo una sola volta ciascuna rappresentazione grezza richiesta da `sc.model.input_kinds` a partire dal file `.pickle` originale in `Dataset/originals/`. Gestisce la codifica globale delle etichette, l'eventuale sottocampionamento stratificato, la generazione degli split per holdout e cross-validation e la creazione dei `DataLoader` tramite `TrafficDataset` (unimodale) e `MultimodalTrafficDataset` (multimodale), entrambi compatibili con il `default_collate` di PyTorch.
 
+	Le trasformazioni di preprocessing devono preservare la shape degli input (vincolo verificato esplicitamente in `apply_data_preprocessing()`), poiché le `input_shapes` passate ai modelli vengono ricavate dalle rappresentazioni grezze prima dello split.
+
 	**Identificazione degli artefatti nella pipeline:** \n
 		- Cache grezza
 		Identificata da `input_kind` (es. `packets.npz`, `histograms_mtu<mtu>_bin<bin_size>.npz` dentro la cartella condivisa per i filtri attivi in `Dataset/caches/`).
@@ -1102,6 +1104,11 @@ def apply_data_preprocessing(
 		lengths (np.ndarray | None): Lunghezze valide per ciascun campione (None per 'histograms').
 		preprocessing (PreprocessingConfig): Configurazione di preprocessing specifica del branch.
 
+	Raises:
+		ValueError: Se lo scaler altera la shape dell'input.
+		ValueError: Se vengono rilevati valori non finiti.
+		ValueError: Se vengono rilevati valori <= -1 con strategia 'Log1p'.
+
 	Returns:
 		np.ndarray: Array float32 preprocessato, con la stessa forma dell'input.
 	"""
@@ -1113,7 +1120,7 @@ def apply_data_preprocessing(
 
 	#	----------------------------------------------------------------	#
 	#	CASO SPECIALE: Identity senza mascheramento
-	#	Nessuna trasformazione né copia superflua.
+	#	Nessuna trasformazione né copia superflua (lo scaler non viene chiamato).
 
 	if preprocessing.strategy == "Identity" and not (lengths is not None and preprocessing.apply_length_mask):
 		if not np.isfinite(X).all():
@@ -1140,7 +1147,19 @@ def apply_data_preprocessing(
 
 		# Se per un caso anomalo 'valid' non avesse alcuna riga vera (es. array vuoto o tutte le lunghezze a 0), X[valid] avrebbe shape (0, width) e scaler.transform(...) in scikit-learn solleverebbe un ValueError.
 		if valid.any():
-			X_proc[valid] = scaler.transform(data_to_transform)
+			transformed = scaler.transform(data_to_transform)
+			transformed = np.asarray(transformed, dtype=np.float32)
+
+			if transformed.shape != data_to_transform.shape:
+				raise ValueError(
+					"Errore nell'applicazione del preprocessing: \n"
+					"Lo scaler deve preservare la shape dell'input. \n"
+					f"Atteso: {data_to_transform.shape}. Ricevuto: {transformed.shape}."
+				)
+
+			X_proc[valid] = transformed
+
+			# end if
 
 	#	----------------------------------------------------------------	#
 	#	Applicazione dello scaling selezionato.
@@ -1154,12 +1173,19 @@ def apply_data_preprocessing(
 				"Rilevati valori <= -1 prima della trasformazione."
 			)
 
-		X_proc = scaler.transform(data_to_transform).reshape(X.shape)
+		transformed = scaler.transform(data_to_transform)
+		transformed = np.asarray(transformed, dtype=np.float32)
+		if transformed.shape != data_to_transform.shape:
+			raise ValueError(
+				"Errore nell'applicazione del preprocessing: \n"
+				"Lo scaler deve preservare la shape dell'input. \n"
+				f"Atteso: {data_to_transform.shape}. Ricevuto: {transformed.shape}."
+			)
+
+		X_proc = transformed.reshape(X.shape)
 
 	#	----------------------------------------------------------------	#
 	#	Validazione e ritorno del dataset pre-processato.
-
-	X_proc = np.asarray(X_proc, dtype=np.float32)
 
 	if not np.isfinite(X_proc).all():
 		raise ValueError(
@@ -2066,8 +2092,14 @@ def compute_data_loaders(
 			val_proc = apply_data_preprocessing(splits["val"], scaler, branch_val_lengths_list, branch.preprocessing)
 			test_proc = apply_data_preprocessing(splits["test"], scaler, branch_test_lengths_list, branch.preprocessing)
 
-			# Memorizza scaler e split preprocessati in cache per un eventuale riuso da parte di altri branch con la stessa chiave.
 			if rc.launch.exec_mode_train:
+
+				# Qualunque tentativo di modifica in-place sul np.ndarray condiviso solleva subito ValueError.
+				train_proc.setflags(write=False)
+				val_proc.setflags(write=False)
+				test_proc.setflags(write=False)
+
+				# Memorizza scaler e split preprocessati in cache per un eventuale riuso da parte di altri branch con la stessa chiave.
 				preprocessed_cache[cache_key] = (scaler, train_proc, val_proc, test_proc)
 
 			# Assegna i riferimenti al branch corrente.
@@ -2221,6 +2253,7 @@ def prepare_data_pipeline(
 	flow_ids = metadata["FlowID"].to_numpy(dtype=np.int64)
 
 	# Mappa univoca delle dimensioni spaziali/sequenziali attesa da ciascun branch.
+	# Vincolo: il preprocessing deve preservare la shape dell'input (verificato in apply_data_preprocessing()). Se in futuro si introducono trasformazioni che alterano la dimensionalità (es. PCA), le shape dovranno essere aggiornate dopo il preprocessing per ciascun branch.
 	input_shapes = {
 		branch.name: (
 			raw_inputs[branch.input_kind].shape[-2],
