@@ -7,8 +7,11 @@
     Questo modulo contiene diverse funzioni di utilità per la gestione dell'esecuzione degli esperimenti.
 """
 
-#	####################################################################	#
-#	Librerie
+#   ####################################################################    #
+#   Librerie
+
+import torch
+import pandas as pd
 
 from pathlib import Path
 from tqdm import tqdm
@@ -24,54 +27,8 @@ import threading
 import time
 import traceback
 
-#	####################################################################	#
-#	Funzioni di conversione / verifica dei dati
-
-def parse_seconds(seconds: float) -> str:
-    # Separa i secondi interi dalla parte decimale
-    sec_int = int(seconds)
-    milliseconds = int(round((seconds - sec_int) * 1000))
-
-    # Gestione dell'eventuale arrotondamento a 1000 ms
-    if milliseconds >= 1000:
-        sec_int += 1
-        milliseconds -= 1000
-
-    # Formatta ore, minuti e secondi con time.strftime usando l'orario UTC/epoch
-    time_str = time.strftime("%H:%M:%S", time.gmtime(sec_int))
-
-    return f"{time_str}.{milliseconds:03d}"
-
-    # end
-
-def check_seconds(value, name: str) -> float | None:
-    """Verifica che il valore rappresenti una durata in secondi non negativa e finita.
-
-    Args:
-        value: Valore da verificare.
-        name (str): Nome del parametro o contesto per i messaggi di errore.
-
-    Raises:
-        ValueError: Se il valore non rappresenta una durata valida in secondi.
-
-    Returns:
-        float | None: Durata in secondi, oppure None se il valore era None.
-    """
-
-    if value is None:
-        return None
-
-    value = float(value)
-
-    if not np.isfinite(value) or value < 0:
-        raise ValueError(
-            f"Errore nella validazione del tempo ({name}): \n"
-            f"Durata non finita o negativa."
-        )
-
-    return value
-
-    # end
+#   ####################################################################    #
+#   Validazione e conversione dei valori
 
 def check_positive_int(
         value, name: str,
@@ -188,8 +145,105 @@ def check_integer_array(values, size: int, name: str, allow_duplicates: bool = F
 
     # end
 
-#	####################################################################	#
-#	Funzioni di utilità per la scrittura atomica
+def check_option(
+        value,
+        options: frozenset[str],
+        name: str,
+        allow_none: bool = False,
+        error_type: type[Exception] = ValueError,
+    ) -> str | None:
+    """Verifica che `value` sia una stringa appartenente al vocabolario `options` (o `None` se consentito).
+
+	Args:
+		value (Any): Valore da validare.
+		options (frozenset[str]): Insieme dei valori stringa ammissibili.
+		name (str): Nome del parametro o campo, utilizzato nei messaggi di errore.
+		allow_none (bool, optional): Se `True`, consente `None` come valore valido. Defaults to False.
+		error_type (type[Exception], optional): Tipo di eccezione da sollevare se `value` è una stringa non presente in `options`. Defaults to ValueError.
+
+	Raises:
+		ValueError: Se `value` è `None` quando `allow_none` è `False`.
+		TypeError: Se `value` non è una stringa (né `None` quando consentito).
+		error_type: Se `value` è una stringa non compresa in `options` (di default `ValueError`).
+
+	Returns:
+		str | None: Il valore validato, oppure `None` se `allow_none` è `True` e `value` è `None`.
+	"""
+
+    if value is None:
+        if allow_none:
+            return None
+
+        raise ValueError(
+            f"Campo '{name}' non valido: atteso uno tra {sorted(options)}, ricevuto None."
+        )
+
+    if not isinstance(value, str):
+        raise TypeError(
+            f"Campo '{name}' non valido: attesa una stringa, ricevuto '{type(value).__name__}'."
+        )
+
+    if value not in options:
+        raise error_type(
+            f"Valore non valido per '{name}': '{value}'. \n"
+            f"Opzioni disponibili: {sorted(options)}."
+        )
+
+    return value
+
+    # end
+
+#   ####################################################################    #
+#   Gestione degli intervalli temporali
+
+def parse_seconds(seconds: float) -> str:
+    # Separa i secondi interi dalla parte decimale
+    sec_int = int(seconds)
+    milliseconds = int(round((seconds - sec_int) * 1000))
+
+    # Gestione dell'eventuale arrotondamento a 1000 ms
+    if milliseconds >= 1000:
+        sec_int += 1
+        milliseconds -= 1000
+
+    # Formatta ore, minuti e secondi con time.strftime usando l'orario UTC/epoch
+    time_str = time.strftime("%H:%M:%S", time.gmtime(sec_int))
+
+    return f"{time_str}.{milliseconds:03d}"
+
+    # end
+
+def check_seconds(value, name: str) -> float | None:
+    """Verifica che il valore rappresenti una durata in secondi non negativa e finita.
+
+    Args:
+        value: Valore da verificare.
+        name (str): Nome del parametro o contesto per i messaggi di errore.
+
+    Raises:
+        ValueError: Se il valore non rappresenta una durata valida in secondi.
+
+    Returns:
+        float | None: Durata in secondi, oppure None se il valore era None.
+    """
+
+    if value is None:
+        return None
+
+    value = float(value)
+
+    if not np.isfinite(value) or value < 0:
+        raise ValueError(
+            f"Errore nella validazione del tempo ({name}): \n"
+            f"Durata non finita o negativa."
+        )
+
+    return value
+
+    # end
+
+#   ####################################################################    #
+#   Scrittura atomica dei file
 
 def atomic_write(path, writer):
     """Crea un file temporaneo nella stessa directory della destinazione, delega la scrittura del contenuto alla funzione writer e, dopo aver sincronizzato il file, lo sposta sul percorso finale tramite os.replace.
@@ -284,8 +338,19 @@ def atomic_dump_command(path: Path) -> None:
 
     # end
 
-#	####################################################################	#
-#	Funzioni di utilità per la barra di avanzamento personalizzata
+#   ####################################################################    #
+#   Gestione dei dispositivi di calcolo
+
+def synchronize_device(device):
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+    # end
+
+#   ####################################################################    #
+#   Gestione dell'output a terminale e del logging
 
 def custom_tqdm(*args, **kwargs):
     """ Crea una barra di avanzamento tqdm personalizzata che bypassa il duplicatore degli stream. Utile per visualizzare correttamente le barre di avanzamento nei terminali che utilizzano ProxyStream. """
@@ -296,8 +361,116 @@ def custom_tqdm(*args, **kwargs):
 
     # end
 
-#	####################################################################	#
-#	Classi
+def format_block(tag: str, items: list[str]) -> str:
+    """Formatta una dataclass con un tag e una lista di righe/sotto-blocchi indentati con '|  '."""
+
+    lines = [tag]
+
+    for item in items:
+        for line in item.splitlines():
+            lines.append(f"  |  {line}")
+
+    return "\n".join(lines) + "\n"
+
+    # end
+
+def print_training_table(history: pd.DataFrame, last_n: int = 3, best_epoch: int | None = None) -> None:
+    """Stampa i risultati di addestramento e validazione delle ultime epoche completate. Se best_epoch è fornito, aggiunge o evidenzia l'epoca migliore.
+
+    Le durate sono espresse in secondi nello storico.
+    Accuracy e macro-F1 sono già espresse in percentuale.
+    La macro-F1 di training non viene calcolata ed è mostrata come "-".
+
+    Args:
+        history: Storico delle epoche completate.
+        last_n: Numero massimo di epoche da stampare. Default a 3.
+        best_epoch: Epoca migliore da evidenziare, se disponibile. Default a None. Se non rientra nelle ultime last_n, viene aggiunta come riga extra.
+    """
+
+    def format_time(value):
+        return "N/D" if pd.isna(value) else parse_seconds(float(value))
+
+    def format_metric(value, percentage=True):
+        if pd.isna(value):
+            return "N/D"
+        return f"{float(value):.4f}" + ("%" if percentage else "")
+
+    #   ################################################################    #
+    #   Validazione dei parametri di input.
+
+    if last_n < 1:
+        raise ValueError("last_n deve essere maggiore o uguale a 1.")
+
+    if history.empty:
+        return
+
+    #   ################################################################    #
+    #   Preparazione della tabella di output.
+
+    train_rows = []
+    val_rows = []
+    epoch_labels = []
+
+    selected = history.tail(last_n)
+    columns = ["epoch", "time", "loss", "accuracy", "macro_f1"]
+
+    if best_epoch is not None:
+        best_rows = history.loc[history["epoch"] == best_epoch]
+
+        # Se l’epoca non è presente nello storico, viene ignorata.
+        if not best_rows.empty and not selected["epoch"].eq(best_epoch).any():
+            selected = pd.concat([best_rows.tail(1), selected], ignore_index=True)
+
+        # end if
+    
+    for row in selected.to_dict(orient="records"):
+        current_epoch = int(row["epoch"])
+
+        train_rows.append({
+            "epoch": current_epoch,
+            "time": format_time(row.get("train_time")),
+            "loss": format_metric(row["train_loss"], percentage=False),
+            "accuracy": format_metric(row["train_accuracy"]),
+            "macro_f1": "-",
+        })
+
+        val_rows.append({
+            "epoch": current_epoch,
+            "time": format_time(row.get("val_time")),
+            "loss": format_metric(row["val_loss"], percentage=False),
+            "accuracy": format_metric(row["val_accuracy"]),
+            "macro_f1": format_metric(row["val_macrof1"]),
+        })
+
+        epoch_labels.append("Best" if current_epoch == best_epoch else "")
+
+        # end for
+
+    #   ################################################################    #
+    #   Composizione e stampa della tabella.
+
+    rows = [
+        # Riga vuota per etichetta 'Training'
+        dict.fromkeys(columns, ""),
+        *train_rows,
+
+        # Riga vuota per separare i gruppi.
+        dict.fromkeys(columns, ""),
+
+        # Riga vuota per etichetta 'Validation'
+        dict.fromkeys(columns, ""),
+        *val_rows,
+    ]
+
+    print("\n" + 
+        pd.DataFrame(
+            rows,
+            index= ["Training", *epoch_labels, "", "Validation", *epoch_labels],
+            columns= columns
+        ).to_string(justify="right")
+    )
+
+    # end
 
 class TerminalLog:
     """

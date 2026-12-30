@@ -18,8 +18,6 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import MaxNLocator
 import seaborn as sns
 
-from Source.configuration import SessionConfig
-
 #   ####################################################################    #
 #   Funzioni di utilità
 
@@ -167,17 +165,9 @@ def draw_quantum_circuit(model):
 	if model is None or not model.is_quantum:
 		raise ValueError("Il modello fornito non è quantistico.")
 
-	# Modello attuale (models.py): tutto il circuito quantistico è in 'processing_block'.
-	if hasattr(model, "processing_block"):
-		q_circuit = model.processing_block.qnode
-		q_weights = model.processing_block.torch_layer.weights
-		q_input = model.processing_block.input_dim
-
-	# Modello legacy (quantum_models.py).
-	else:
-		q_circuit = model.qnode
-		q_weights = model.q_layer.weights
-		q_input = model.dense1.out_features
+	q_circuit = model.processing_block.qnode
+	q_weights = model.processing_block.torch_layer.weights
+	q_input = model.processing_block.input_dim
 
 	# Vettore normalizzato: evita problemi con AmplitudeEmbedding(normalize=True) su input nulli.
 	dummy_x = torch.full((q_input,), q_input ** -0.5, dtype=q_weights.dtype)

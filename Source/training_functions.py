@@ -14,11 +14,15 @@
 #   Librerie
 
 import torch
+import torch.nn as nn
 import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, f1_score
 
 from Source.configuration import FitConfig
+from Source.utils import \
+    synchronize_device, \
+    print_training_table
 from Source.utils import \
     parse_seconds, \
     atomic_write, \
@@ -110,111 +114,200 @@ class TestResult:
     # end class
 
 #   ####################################################################    #
-#   Funzioni di utilità
+#   Configurazione dei componenti di addestramento
 
-def print_training_table(history: pd.DataFrame, last_n: int = 3, best_epoch: int | None = None) -> None:
-    """Stampa i risultati di addestramento e validazione delle ultime epoche completate. Se best_epoch è fornito, aggiunge o evidenzia l'epoca migliore.
-
-    Le durate sono espresse in secondi nello storico.
-    Accuracy e macro-F1 sono già espresse in percentuale.
-    La macro-F1 di training non viene calcolata ed è mostrata come "-".
+def build_optimizer(
+        model: nn.Module,
+        fit: FitConfig,
+    ) -> torch.optim.Optimizer:
+    """Costruisce l'ottimizzatore in base alla selezione dell'utente.
 
     Args:
-        history: Storico delle epoche completate.
-        last_n: Numero massimo di epoche da stampare. Default a 3.
-        best_epoch: Epoca migliore da evidenziare, se disponibile. Default a None. Se non rientra nelle ultime last_n, viene aggiunta come riga extra.
+        model (nn.Module): Modello da ottimizzare.
+        fit (FitConfig): Configurazione dei parametri di addestramento.
+
+    Raises:
+        NotImplementedError: Se il tipo di ottimizzatore selezionato non è supportato.
+
+    Returns:
+        L'ottimizzatore costruito in base alla selezione dell'utente.
     """
 
-    def format_time(value):
-        return "N/D" if pd.isna(value) else parse_seconds(float(value))
+    opt_cfg = fit.optimizer
 
-    def format_metric(value, percentage=True):
-        if pd.isna(value):
-            return "N/D"
-        return f"{float(value):.4f}" + ("%" if percentage else "")
+    def get_optimizer_params(names: list[str]) -> dict:
+        ret = {}
 
-    #   ################################################################    #
-    #   Validazione dei parametri di input.
+        if "lr" in names:
+            ret["lr"] = opt_cfg.learning_rate
+        if "weight_decay" in names:
+            ret["weight_decay"] = opt_cfg.weight_decay
+        if "eps" in names:
+            ret["eps"] = opt_cfg.epsilon
+        if "momentum" in names:
+            ret["momentum"] = opt_cfg.momentum
+        if "betas" in names:
+            ret["betas"] = (opt_cfg.beta1, opt_cfg.beta2)
+        if "alpha" in names:
+            ret["alpha"] = opt_cfg.alpha
 
-    if last_n < 1:
-        raise ValueError("last_n deve essere maggiore o uguale a 1.")
+        return ret
 
-    if history.empty:
-        return
+        # end get_optimizer_params
 
-    #   ################################################################    #
-    #   Preparazione della tabella di output.
+    if opt_cfg.name == "adam":
+        return torch.optim.Adam(
+            model.parameters(),
+            **get_optimizer_params(["lr", "eps", "betas"]),
+        )
 
-    train_rows = []
-    val_rows = []
-    epoch_labels = []
+    elif opt_cfg.name == "adamw":
+        return torch.optim.AdamW(
+            model.parameters(),
+            **get_optimizer_params(["lr", "weight_decay", "eps", "betas"]),
+        )
 
-    selected = history.tail(last_n)
-    columns = ["epoch", "time", "loss", "accuracy", "macro_f1"]
+    elif opt_cfg.name == "sgd":
+        return torch.optim.SGD(
+            model.parameters(),
+            **get_optimizer_params(["lr", "weight_decay", "momentum"]),
+        )
 
-    if best_epoch is not None:
-        best_rows = history.loc[history["epoch"] == best_epoch]
+    elif opt_cfg.name == "rmsprop":
+        return torch.optim.RMSprop(
+            model.parameters(),
+            **get_optimizer_params(["lr", "weight_decay", "eps", "momentum", "alpha"]),
+        )
 
-        # Se l’epoca non è presente nello storico, viene ignorata.
-        if not best_rows.empty and not selected["epoch"].eq(best_epoch).any():
-            selected = pd.concat([best_rows.tail(1), selected], ignore_index=True)
+    # Controllo già eseguito in configuration.py
+    else:
+        pass
 
-        # end if
-    
-    for row in selected.to_dict(orient="records"):
-        current_epoch = int(row["epoch"])
-
-        train_rows.append({
-            "epoch": current_epoch,
-            "time": format_time(row.get("train_time")),
-            "loss": format_metric(row["train_loss"], percentage=False),
-            "accuracy": format_metric(row["train_accuracy"]),
-            "macro_f1": "-",
-        })
-
-        val_rows.append({
-            "epoch": current_epoch,
-            "time": format_time(row.get("val_time")),
-            "loss": format_metric(row["val_loss"], percentage=False),
-            "accuracy": format_metric(row["val_accuracy"]),
-            "macro_f1": format_metric(row["val_macrof1"]),
-        })
-
-        epoch_labels.append("Best" if current_epoch == best_epoch else "")
-
-        # end for
-
-    #   ################################################################    #
-    #   Composizione e stampa della tabella.
-
-    rows = [
-        # Riga vuota per etichetta 'Training'
-        dict.fromkeys(columns, ""),
-        *train_rows,
-
-        # Riga vuota per separare i gruppi.
-        dict.fromkeys(columns, ""),
-
-        # Riga vuota per etichetta 'Validation'
-        dict.fromkeys(columns, ""),
-        *val_rows,
-    ]
-
-    print("\n" + 
-        pd.DataFrame(
-            rows,
-            index= ["Training", *epoch_labels, "", "Validation", *epoch_labels],
-            columns= columns
-        ).to_string(justify="right")
-    )
+    raise ValueError("L'ottimizzatore non è stato creato correttamente.")
 
     # end
 
-def synchronize_device(device):
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-    elif device.type == "mps":
-        torch.mps.synchronize()
+def build_scheduler(
+        optimizer: torch.optim.Optimizer,
+        train_loader: torch.utils.data.DataLoader,
+        fit: FitConfig,
+    ):
+    """Costruisce lo scheduler di apprendimento in base alla selezione dell'utente.
+
+    Args:
+        optimizer (torch.optim.Optimizer): Ottimizzatore da associare allo scheduler.
+        train_loader (torch.utils.data.DataLoader): DataLoader del set di addestramento.
+        fit (FitConfig): Configurazione dei parametri di addestramento.
+
+    Returns:
+        Lo scheduler di apprendimento costruito in base alla selezione dell'utente,
+        oppure None se `fit.scheduler` è None.
+    """
+
+    scheduler_cfg = fit.scheduler
+    if scheduler_cfg is None:
+        return None
+
+    training_epochs = fit.training.epochs
+
+    if scheduler_cfg.name == "one_cycle":
+        return torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr= scheduler_cfg.max_lr,
+            steps_per_epoch= len(train_loader),
+            epochs= training_epochs,
+        )
+
+    elif scheduler_cfg.name == "linear":
+        return torch.optim.lr_scheduler.LinearLR(
+            optimizer,
+            start_factor= scheduler_cfg.start_factor,
+            total_iters= training_epochs,
+        )
+
+    elif scheduler_cfg.name == "step":
+        return torch.optim.lr_scheduler.StepLR(
+            optimizer,
+            step_size= scheduler_cfg.step_size,
+            gamma= scheduler_cfg.gamma,
+        )
+
+    # Controllo già eseguito in configuration.py
+    else:
+        pass
+
+    raise ValueError("Lo scheduler non è stato creato correttamente.")
+
+    # end
+
+def build_loss_function(
+        y_train: torch.Tensor,
+        num_classes: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        fit: FitConfig,
+    ) -> nn.Module:
+    """Costruisce la funzione di loss in base alla selezione dell'utente.
+
+    Args:
+        y_train (torch.Tensor): Tensor contenente le etichette di addestramento.
+        num_classes (int): Numero totale di classi.
+        device (torch.device): Il device su cui eseguire i calcoli.
+        dtype (torch.dtype): Il tipo di dato da utilizzare per i tensori.
+        fit (FitConfig): Configurazione dei parametri di addestramento.
+
+    Raises:
+        ValueError: Se la Focal Loss viene richiesta senza FocalLossConfig.
+
+    Returns:
+        nn.Module: La funzione di loss costruita.
+    """
+
+    loss_cfg = fit.loss
+
+    def compute_class_weights() -> torch.Tensor:
+        """ Calcola i pesi di classe per il bilanciamento del dataset. """
+
+        y = np.asarray(y_train.cpu() if torch.is_tensor(y_train) else y_train).astype(int)
+        counts = np.bincount(y, minlength=num_classes)
+        weights = np.where(counts > 0, len(y) / (num_classes * np.maximum(counts, 1)), 1.0)
+
+        return torch.tensor(weights, dtype=dtype, device=device)
+
+        # end
+
+    if loss_cfg.name == "cross_entropy":
+        return nn.CrossEntropyLoss()
+
+    elif loss_cfg.name == "weighted_cross_entropy":
+        w = compute_class_weights().to(device)
+        return nn.CrossEntropyLoss(weight=w)
+
+    elif loss_cfg.name == "focal":
+        if loss_cfg.focal.focal_alpha == "class_weights":
+            alpha_tensor = compute_class_weights()
+
+        elif loss_cfg.focal.focal_alpha == "uniform":
+            alpha_tensor = torch.ones(num_classes, dtype=dtype, device=device)
+
+        # Controllo già eseguito in configuration.py (vedi FocalLossConfig)
+        else:
+            pass
+
+        return torch.hub.load(
+            "adeelh/pytorch-multi-class-focal-loss",
+            model= "FocalLoss",
+            alpha= alpha_tensor,
+            gamma= loss_cfg.focal.focal_gamma,
+            reduction= "mean",
+            force_reload= False,
+        )
+
+    # Controllo già eseguito in configuration.py (vedi LossConfig)
+    else:
+        pass
+
+    raise ValueError("La funzione di loss non è stata creata correttamente.")
 
     # end
 

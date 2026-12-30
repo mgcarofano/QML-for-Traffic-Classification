@@ -31,22 +31,15 @@ from Source.traffic_dataset import prepare_data_pipeline
 
 # Machine Learning and Quantum ML
 import torch
-import torch.nn as nn
 from Source.cross_validation_report import CrossValidationReport
 from Source.models import _BaseModel
-from Source.models import \
-	is_legacy_checkpoint, \
-	migrate_legacy_weights, \
-	add_missing_logit_scale, \
-	swap_groupnorm_to_batchnorm, \
-	select_model_legacy
+from Source.models import add_missing_logit_scale, swap_groupnorm_to_batchnorm
 from Source.models import \
 	weight_init, \
 	check_model_compatibility, \
 	select_model
-from Source.training_functions import \
-	train_model, \
-	test_model
+from Source.training_functions import build_optimizer, build_scheduler, build_loss_function
+from Source.training_functions import train_model, test_model
 
 # Visualization
 import matplotlib.pyplot as plt
@@ -321,7 +314,7 @@ def resolve_checkpoint_session(execution_config: ExecutionConfig) -> tuple[Path,
 	# end
 
 #	####################################################################	#
-#	Configurazione dei componenti di addestramento.
+#	Gestione del modello.
 
 def init_model(device, dtype, fold_index: int, num_classes: int, input_shape: tuple):
 	"""Inizializza e restituisce il modello selezionato. Il blocco classico utilizza il dispositivo e la precisione specificati, mentre il blocco quantum utilizza CPU/float64.
@@ -359,32 +352,7 @@ def init_model(device, dtype, fold_index: int, num_classes: int, input_shape: tu
 	#	################################################################	#
 	#	Scelta e istanziazione del modello.
 
-	height, width = input_shape
-
-	if session_config.model.is_legacy and session_config.model.is_flowpic:
-		raise NotImplementedError(
-			"Errore nel caricamento del modello. \n"
-			"I modelli legacy non supportano input di tipo 'flowpic'.",
-		)
-
-	if not session_config.model.is_legacy:
-		model : _BaseModel = select_model(
-			num_classes, fold_seed, input_shape,
-			session_config, runtime_config
-		)
-
-	elif session_config.model.is_legacy:
-		model = select_model_legacy(
-			model_name=session_config.model.name,
-			n_features=width,
-			n_packets=height,
-			num_classes=num_classes,
-			n_layers=session_config.model.quantum.q_layers,
-			n_qubits=session_config.model.quantum.n_qubits,
-			n_shots=session_config.model.quantum.n_shots,
-			dev_name=session_config.model.quantum.simulator,
-			random_seed=runtime_config.launch.random_seed
-		)
+	model: _BaseModel = select_model(num_classes, fold_seed, input_shape, session_config)
 
 	# Inizializzazione classica su CPU nella precisione richiesta.
 	model = model.to(device="cpu", dtype=dtype)
@@ -407,198 +375,6 @@ def init_model(device, dtype, fold_index: int, num_classes: int, input_shape: tu
 
 	# end
 
-def build_optimizer(model):
-	"""Costruisce l'ottimizzatore in base alla selezione dell'utente.
-
-	Args:
-		model (nn.Module): Modello da ottimizzare.
-
-	Raises:
-		ValueError: Se il tipo di ottimizzatore selezionato non è supportato.
-
-	Returns:
-		L'ottimizzatore costruito in base alla selezione dell'utente.
-	"""
-
-	def get_optimizer_params(names: list):
-		ret = {}
-
-		if 'lr' in names:
-			ret['lr'] = session_config.optimizer.learning_rate
-		if 'weight_decay' in names:
-			ret['weight_decay'] = session_config.optimizer.weight_decay
-		if 'eps' in names:
-			ret['eps'] = session_config.optimizer.epsilon
-		if 'momentum' in names:
-			ret['momentum'] = session_config.optimizer.momentum
-		if 'betas' in names:
-			ret['betas'] = (
-				session_config.optimizer.beta1,
-				session_config.optimizer.beta2
-			)
-		if 'alpha' in names:
-			ret['alpha'] = session_config.optimizer.alpha
-
-		return ret
-
-		# end
-
-	if session_config.optimizer.name == 'Adam':
-		optimizer = torch.optim.Adam(
-			model.parameters(),
-			**get_optimizer_params(['lr', 'eps', 'betas']),
-		)
-
-	elif session_config.optimizer.name == 'AdamW':
-		optimizer = torch.optim.AdamW(
-			model.parameters(),
-			**get_optimizer_params(['lr', 'weight_decay', 'eps', 'betas']),
-		)
-
-	elif session_config.optimizer.name == 'SGD':
-		optimizer = torch.optim.SGD(
-			model.parameters(),
-			**get_optimizer_params(['lr', 'weight_decay', 'momentum'])
-		)
-
-	elif session_config.optimizer.name == 'RMSprop':
-		optimizer = torch.optim.RMSprop(
-			model.parameters(),
-			**get_optimizer_params(['lr', 'weight_decay', 'eps', 'momentum', 'alpha'])
-		)
-
-	else:
-		# Controllo già eseguito in configuration.py
-		pass
-
-	return optimizer
-
-	# end
-
-def build_scheduler(optimizer, train_loader):
-	"""Costruisce lo scheduler di apprendimento in base alla selezione dell'utente.
-
-	Args:
-		optimizer (torch.optim.Optimizer): Ottimizzatore da associare allo scheduler.
-		train_loader (torch.utils.data.DataLoader): DataLoader del set di addestramento.
-
-	Raises:
-		ValueError: Se il tipo di scheduler selezionato non è supportato.
-
-	Returns:
-		Lo scheduler di apprendimento costruito in base alla selezione dell'utente,
-		oppure None se 'NoSched' è selezionato.
-	"""
-
-	lr_sched = None
-
-	if session_config.scheduler.name == 'OneCycleSched':
-		lr_sched = torch.optim.lr_scheduler.OneCycleLR(
-			optimizer,
-			max_lr=session_config.scheduler.max_lr,
-			steps_per_epoch=len(train_loader),
-			epochs=session_config.fit.training.epochs
-		)
-
-	elif session_config.scheduler.name == 'LinearSched':
-		lr_sched = torch.optim.lr_scheduler.LinearLR(
-			optimizer,
-			start_factor=session_config.scheduler.start_factor,
-			total_iters=session_config.fit.training.epochs
-		)
-
-	elif session_config.scheduler.name == 'StepSched':
-		lr_sched = torch.optim.lr_scheduler.StepLR(
-			optimizer,
-			step_size=session_config.scheduler.step_size,
-			gamma=session_config.scheduler.gamma
-		)
-
-	elif session_config.scheduler.name == 'NoSched':
-		lr_sched = None
-
-	else:
-		# Controllo già eseguito in configuration.py
-		pass
-
-	return lr_sched
-
-	# end
-
-def build_loss_function(
-		y_train : torch.Tensor,
-		num_classes : int,
-		device : torch.device,
-		dtype: torch.dtype,
-	) -> nn.Module:
-	"""Costruisce la funzione di loss in base alla selezione dell'utente.
-
-	Args:
-		y_train (torch.Tensor): Tensor contenente le etichette di addestramento.
-		num_classes (int): Numero totale di classi.
-		device (torch.device): Il device su cui eseguire i calcoli.
-		dtype (torch.dtype): Il tipo di dato da utilizzare per i tensori.
-
-	Raises:
-		ValueError: Se il tipo di loss selezionato non è supportato.
-		ValueError: Se il tipo di alpha per la Focal Loss non è supportato.
-
-	Returns:
-		nn.Module: La funzione di loss costruita.
-	"""
-
-	def compute_class_weights() -> torch.FloatTensor:
-		""" Calcola i pesi di classe per il bilanciamento del dataset. """
-
-		y = np.asarray(y_train.cpu() if torch.is_tensor(y_train) else y_train).astype(int)
-		counts = np.bincount(y, minlength=num_classes)
-		weights = np.where(counts > 0, len(y) / (num_classes * np.maximum(counts, 1)), 1.0)
-
-		return torch.tensor(
-			weights,
-			dtype=dtype,
-			device=device
-		)
-
-		# end
-
-	if session_config.fit.loss.name == "CrossEntropy":
-		return nn.CrossEntropyLoss()
-
-	elif session_config.fit.loss.name == "WeightedCrossEntropy":
-		w = compute_class_weights().to(device)
-		return nn.CrossEntropyLoss(weight=w)
-
-	elif session_config.fit.loss.name == "Focal":
-		if session_config.fit.loss.alpha == "class_weights":
-			alpha_tensor = compute_class_weights()
-		elif session_config.fit.loss.alpha == "uniform":
-			alpha_tensor = torch.ones(
-				num_classes,
-				dtype=dtype,
-				device=device
-			)
-		else:
-			# Controllo già eseguito in configuration.py
-			pass
-
-		return torch.hub.load(
-			'adeelh/pytorch-multi-class-focal-loss',
-			model='FocalLoss',
-			alpha=alpha_tensor, gamma=session_config.fit.loss.focal_gamma,
-			reduction='mean',
-			force_reload=False
-		)
-
-	else:
-		# Controllo già eseguito in configuration.py
-		pass
-
-	# end
-
-#	####################################################################	#
-#	Stampa e recupero delle informazioni sul modello e sui parametri.
-
 def get_model_info(model) -> str:
 	"""Restituisce le informazioni sul modello, tra cui il nome della classe del modello, il numero di parametri addestrabili e la struttura interna dei suoi livelli.
 
@@ -614,10 +390,7 @@ def get_model_info(model) -> str:
 		for name, p in model.named_parameters()
 	], columns=["Name", "Shape", "Params"])
 
-	input_str = \
-		f"{model.input_kind}, {model.input_height}x{model.input_width}" \
-		if not model.is_legacy \
-		else f"{session_config.model.input_kind}, {model.n_packets}x{model.n_features}"
+	input_str = f"{model.input_kind}, {model.input_height}x{model.input_width}"
 
 	return (
 		"Informazioni sul dataset: \n"
@@ -968,36 +741,9 @@ def main(terminal_log: TerminalLog):
 			# Si caricano i pesi salvati del modello dalla directory di output specificata.
 			weights = torch.load(fold_model_path, map_location="cpu", weights_only=True)
 
-			legacy_class = is_legacy_checkpoint(weights)
-			# print(f"Legacy configuration: {legacy_class}, {session_config.model.is_legacy}")
-
-			# Possibili combinazioni:
-			# FALSE, FALSE -> FALSE
-			# I pesi caricati non contengono layer legacy e il modello corrente non è in modalità legacy.
-			# FALSE, TRUE -> ERRORE
-			# I pesi caricati non contengono layer legacy e il modello corrente è in modalità legacy.
-			# TRUE, FALSE -> TRUE
-			# I pesi caricati contengono layer legacy e il modello corrente non è in modalità legacy.
-			# TRUE, TRUE -> FALSE
-			# I pesi caricati contengono layer legacy e il modello corrente è in modalità legacy.
-
-			if not legacy_class and session_config.model.is_legacy:
-				raise ValueError(
-					"Errore nel caricamento dei pesi: \n"
-					"I pesi non contengono layer legacy ma è stato selezionato un modello legacy. \n"
-					"Riprova con --no-model.is_legacy."
-				)
-
-			# La migrazione dei pesi è necessaria solo se nel checkpoint ci sono layer non compatibili con il formato corrente.
-			# La verifica viene eseguita direttamente all'interno di questa funzione.
-			if legacy_class and not session_config.model.is_legacy:
-				weights = migrate_legacy_weights(weights)
-
 			# Nei checkpoint più recenti, il layer 'logit_scale' potrebbe essere mancante.
 			# Si utilizza il valore 1.0 per preservare il comportamento originale del modello senza riscalamento.
-			if not session_config.model.is_legacy:
-				runtime_config.debug_print("Aggiunta del layer 'logit_scale' con valore 1.0.")
-				weights = add_missing_logit_scale(model, weights, value=1.0)
+			weights = add_missing_logit_scale(model, weights, value=1.0)
 
 			# Per checkpoint addestrati con BatchNorm2d al posto di GroupNorm.
 			replaced = swap_groupnorm_to_batchnorm(model, weights)
@@ -1041,20 +787,15 @@ def main(terminal_log: TerminalLog):
 			#	--------------------------------------------------------	#
 			#	Configurazione dei componenti di addestramento.
 
-			optimizer = build_optimizer(model)
-			if optimizer is None:
-				raise ValueError("L'ottimizzatore non è stato creato correttamente.")
+			optimizer = build_optimizer(model, session_config.fit)
 
-			lr_sched = build_scheduler(optimizer, train_loader)
-			if lr_sched is None and session_config.scheduler.name != "NoSched":
-				raise ValueError("Lo scheduler non è stato creato correttamente.")
+			lr_sched = build_scheduler(optimizer, train_loader, session_config.fit)
 
 			criterion = build_loss_function(
 				train_loader.dataset.y, num_classes, device,
 				model.classifier.weight.dtype,
+				session_config.fit
 			)
-			if criterion is None:
-				raise ValueError("La funzione di loss non è stata creata correttamente.")
 
 			#	--------------------------------------------------------	#
 			#	Esecuzione del loop di addestramento.
@@ -1080,7 +821,7 @@ def main(terminal_log: TerminalLog):
 					train_loader, val_loader,
 					optimizer, lr_sched, criterion,
 					fold_model_path,
-					session_config
+					session_config.fit
 				)
 
 			except Exception as e:

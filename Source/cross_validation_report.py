@@ -31,7 +31,7 @@ from Source.utils import \
     atomic_write, \
     check_positive_int
 
-METRIC_NAMES = ("test_loss", "test_accuracy", "test_macrof1", "test_weightedf1")
+from Source.constants import TEST_METRIC_NAMES
 
 #   ####################################################################    #
 #   Funzioni di utilità
@@ -123,7 +123,7 @@ class CrossValidationReport:
                 "n_train": None, "n_val": None, "n_test": int(test.size),
                 "best_epoch": None, "monitored_metric": None,
                 "best_validation_score": None, "training_interrupted": None,
-                **dict.fromkeys(METRIC_NAMES),
+                **dict.fromkeys(TEST_METRIC_NAMES),
                 "training_time_seconds": None,
                 "fold_time_seconds": None,
             })
@@ -332,8 +332,8 @@ class CrossValidationReport:
 
             table = pd.DataFrame([{
                 "n_test": len(result.predictions),
-                **{name: result.metrics.get(name) for name in METRIC_NAMES},
-            }], columns=["n_test", *METRIC_NAMES])
+                **{name: result.metrics.get(name) for name in TEST_METRIC_NAMES},
+            }], columns=["n_test", *TEST_METRIC_NAMES])
 
             if not table.empty:
                 print("\nMetriche del Test set:")
@@ -388,17 +388,17 @@ class CrossValidationReport:
                 "fold_index": row["fold_index"],
                 "status": row["status"],
                 "n_test": row["n_test"],
-                **{name: row.get(name) for name in METRIC_NAMES},
+                **{name: row.get(name) for name in TEST_METRIC_NAMES},
             }
             for row in self.rows
             if row["status"] == "evaluated"
-        ], columns=["fold_index", "status", "n_test", *METRIC_NAMES])
+        ], columns=["fold_index", "status", "n_test", *TEST_METRIC_NAMES])
 
         if not table.empty:
             print("\nTabella riepilogativa dei fold: ")
             print_metrics_table(table)
 
-        for name in METRIC_NAMES:
+        for name in TEST_METRIC_NAMES:
             table[name] = pd.to_numeric(table[name], errors="coerce")
 
         # end
@@ -442,7 +442,7 @@ class CrossValidationReport:
         #   Concatena le predizioni out-of-fold / holdout ordinate per indice del campione.
         #   Verifica la validità delle predizioni aggregate.
 
-        summary_columns = ["fold_index", "status", "n_test", *METRIC_NAMES]
+        summary_columns = ["fold_index", "status", "n_test", *TEST_METRIC_NAMES]
         integer_columns = ["fold_index", "n_train", "n_val", "n_test", "best_epoch"]
         rows_df = pd.DataFrame(self.rows).astype({col: "Int64" for col in integer_columns})
         summary_df = rows_df.loc[:, summary_columns].copy()
@@ -481,7 +481,7 @@ class CrossValidationReport:
         #   Calcolo delle statistiche sui fold e delle metriche aggregate (pooled).
 
         fold_metrics = {}
-        for metric in METRIC_NAMES:
+        for metric in TEST_METRIC_NAMES:
             values = np.array([row[metric] for row in evaluated], dtype=float)
             fold_metrics[metric] = {
                 "mean": float(values.mean()) if count > 0 else None,
@@ -628,7 +628,7 @@ class CrossValidationReport:
         std_row = {column: None for column in summary_columns}
         std_row["fold_index"] = "STD campionaria"
 
-        for name in METRIC_NAMES:
+        for name in TEST_METRIC_NAMES:
             stats = fold_metrics.get(name, {})
             mean_row[name] = stats.get("mean")
             std_row[name] = stats.get("std")
@@ -640,7 +640,7 @@ class CrossValidationReport:
 
         pooled_metrics = summary.get("pooled_metrics")
         if pooled_metrics is not None:
-            for name in METRIC_NAMES:
+            for name in TEST_METRIC_NAMES:
                 pooled_row[name] = pooled_metrics.get(name)
         else:
             pooled_row["status"] = "N/D"

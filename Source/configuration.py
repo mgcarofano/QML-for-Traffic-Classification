@@ -15,11 +15,21 @@ from argparse import ArgumentParser, Namespace, SUPPRESS, BooleanOptionalAction
 from typing import get_args, get_origin, get_type_hints
 
 from Source.models import MODEL_REGISTRY
-from Source.models import \
-	AVAILABLE_INPUT_KINDS, \
-	AVAILABLE_FEATURE_NORMALIZATIONS, \
-	AVAILABLE_SCHEDULERS
-from Source.utils import check_positive_int
+from Source.utils import check_positive_int, check_option, format_block
+from Source.constants import (
+    AVAILABLE_CLASSICAL_DTYPES,
+    AVAILABLE_DIFF_METHODS,
+    AVAILABLE_FEATURE_NORMALIZATIONS,
+    AVAILABLE_FOCAL_ALPHAS,
+    AVAILABLE_FUSION_STRATEGIES,
+    AVAILABLE_INPUT_KINDS,
+    AVAILABLE_LOSSES,
+    AVAILABLE_MONITORED_METRICS,
+    AVAILABLE_OPTIMIZERS,
+    AVAILABLE_PREPROCESSING_STRATEGIES,
+    AVAILABLE_QUANTUM_SIMULATORS,
+    AVAILABLE_SCHEDULERS,
+)
 
 from math import isclose
 import numpy as np
@@ -449,41 +459,25 @@ def _apply_overrides(defaults, overrides: dict, section_name: str):
 	# end
 
 #	####################################################################	#
-#	Altre funzioni di utilità
-
-def _format_block(tag: str, items: list[str]) -> str:
-	"""Formatta una dataclass con un tag e una lista di righe/sotto-blocchi indentati con '|  '."""
-
-	lines = [tag]
-
-	for item in items:
-		for line in item.splitlines():
-			lines.append(f"  |  {line}")
-
-	return "\n".join(lines) + "\n"
-
-	# end
-
-#	####################################################################	#
 #	Configurazione dei parametri di campionamento e splitting
 
 @dataclass(frozen=True)
 class TrafficFiltersConfig:
 	min_duration: int | None
-	""" Minimum duration of a session in milliseconds. Sessions shorter than this will be discarded. Default is 50 if not specified. """
+	""" Minimum flow duration in milliseconds. Flows shorter than this threshold are discarded. If None, no duration-based filtering is applied. """
 
 	min_packets: int | None
-	""" Minimum number of packets in a session. Sessions with fewer packets will be discarded. Default is 3 if not specified. """
+	""" Minimum number of packets in a flow. Flows containing fewer packets are discarded. If None, no packet-count filtering is applied. """
 
 	min_dim: int | None
-	""" Minimum flow dimension (payload) in bytes. Flows smaller than this will be discarded. Default is 10000 if not specified. """
+	""" Minimum flow payload size in bytes. Flows smaller than this threshold are discarded. If None, no payload-size filtering is applied. """
 
 	@classmethod
 	def from_defaults(cls) -> "TrafficFiltersConfig":
 		return cls(
-			min_duration= None,
-			min_packets= None,
-			min_dim= None,
+			min_duration= None, # 50
+			min_packets= None, # 3
+			min_dim= None, # 10000
 		)
 
 		# end
@@ -503,7 +497,7 @@ class TrafficFiltersConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[FILTERS]", [
+		return format_block("[FILTERS]", [
 			f"Min duration: {self.min_duration}",
 			f"Min packets: {self.min_packets}",
 			f"Min dim: {self.min_dim}",
@@ -522,15 +516,16 @@ class TrafficConfig:
 	""" Dimension in byte of each bin on the Y-axis of the 2D histogram. Default is 10.
 	This means that the Y-axis will be divided into 150 bins, each representing a range of 10 bytes. """
 
-	filters: TrafficFiltersConfig
-	""" A custom object containing the filtering criteria for traffic flows. """
+	filters: TrafficFiltersConfig | None
+	""" Optional filtering criteria for traffic flows. Default is None (no filtering applied).
+	In partial JSON: omitted or `null` disables filtering (`None`); `{}` or a JSON object enables `TrafficFiltersConfig` from defaults with overrides. """
 
 	@classmethod
 	def from_defaults(cls) -> "TrafficConfig":
 		return cls(
 			mtu= 1500,
 			bin_size= 10,
-			filters=TrafficFiltersConfig.from_defaults(),
+			filters= None,
 		)
 
 		# end
@@ -538,11 +533,20 @@ class TrafficConfig:
 	@classmethod
 	def from_args(cls, args: Namespace) -> "TrafficConfig":
 		changes = _overrides(cls, args, "traffic")
-		changes["filters"] = TrafficFiltersConfig.from_args(args)
+		has_filters = any(key.startswith("traffic.filters.") for key in vars(args))
+
+		changes["filters"] = (
+			TrafficFiltersConfig.from_args(args)
+			if has_filters
+			else None
+		)
+
 		return replace(
 			cls.from_defaults(),
 			**changes,
 		)
+
+		# end
 
 	def __post_init__(self) -> None:
 		object.__setattr__(self, "mtu", check_positive_int(self.mtu, 'mtu'))
@@ -551,17 +555,25 @@ class TrafficConfig:
 		if self.bin_size > self.mtu:
 			raise ValueError("La dimensione dei bin non può essere maggiore di MTU.")
 
-		if self.mtu % self.bin_size != 0:
-			raise ValueError("La dimensione dei bin deve dividere esattamente l'MTU.")
+		if self.filters is not None and not isinstance(self.filters, TrafficFiltersConfig):
+			raise ValueError("Il campo 'filters' di TrafficConfig deve essere un oggetto TrafficFiltersConfig o None.")
 
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[TRAFFIC]", [
+		filters_repr = (
+			repr(self.filters)
+			if self.filters is not None
+			else format_block("[FILTERS]", ["None"])
+		)
+
+		return format_block("[TRAFFIC]", [
 			f"MTU: {self.mtu}",
 			f"Bin size: {self.bin_size}",
-			repr(self.filters),
+			filters_repr,
 		])
+
+		# end
 
 	# end class
 
@@ -577,7 +589,7 @@ class CrossValidationConfig:
 	""" Number of folds for cross-validation. """
 
 	test_ratio: float | None
-	""" Proportion of the entire dataset to be used for testing. Default is 0.2 if not specified. """
+	""" Proportion of the dataset allocated to the test set when using a single train/test split. Required when test_folds is 1 and ignored otherwise. Default is None. """
 
 	sub_sample_ratio: float
 	""" Ratio of the dataset to be used for sub-sampling. For example, 0.5 means using 50% of the dataset. Default should be 1.0, meaning the entire dataset is used. """
@@ -588,7 +600,7 @@ class CrossValidationConfig:
 			train_ratio= 0.8,
 			val_ratio= 0.2,
 			test_folds= 5,
-			test_ratio= None,
+			test_ratio= None, # 0.2
 			sub_sample_ratio= 1.0,
 		)
 
@@ -639,7 +651,7 @@ class CrossValidationConfig:
 			if self.test_folds == 1 \
 			else f"Test folds: {self.test_folds}"
 
-		return _format_block("[CROSS-VALIDATION]", [
+		return format_block("[CROSS-VALIDATION]", [
 			f"Sub-sample ratio: {self.sub_sample_ratio}",
 			f"Train ratio: {self.train_ratio}",
 			f"Val ratio: {self.val_ratio}",
@@ -656,7 +668,7 @@ class CrossValidationConfig:
 @dataclass(frozen=True)
 class PreprocessingConfig:
 	strategy: str
-	""" Strategy for preprocessing the dataset. Default is 'MinMax'. """
+	""" Strategy for preprocessing the dataset. Default is 'min_max'. """
 
 	apply_length_mask: bool
 	""" Whether to apply length mask during preprocessing. """
@@ -664,7 +676,7 @@ class PreprocessingConfig:
 	@classmethod
 	def from_defaults(cls) -> "PreprocessingConfig":
 		return cls(
-			strategy= "MinMax",
+			strategy= "min_max",
 			apply_length_mask= True,
 		)
 
@@ -680,16 +692,12 @@ class PreprocessingConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		if self.strategy not in ["Identity", "MinMax", "Log1p"]:
-			raise NotImplementedError(
-				f"Strategia di preprocessing non supportata: {self.strategy}\n"
-				"Strategie disponibili: ['Identity', 'MinMax', 'Log1p']."
-			)
+		check_option(self.strategy, AVAILABLE_PREPROCESSING_STRATEGIES, "strategy", error_type=NotImplementedError)
 
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[PREPROCESSING]", [
+		return format_block("[PREPROCESSING]", [
 			f"Strategy: {self.strategy}",
 			f"Apply length mask? {self.apply_length_mask}",
 		])
@@ -713,7 +721,7 @@ class TrainingConfig:
 	""" Name of the metric to monitor for early stopping. """
 
 	patience: int | None
-	""" Number of epochs to wait for improvement before stopping training. Default is None, meaning it will be automatically calculated based on the total number of epochs. """
+	""" Number of epochs to wait for improvement before stopping training. Automatically derived in `from_defaults()` from `epochs`. Can be `None` or `0` only when `early_stopping=False`. """
 
 	min_delta: float
 	""" Minimum change in the monitored metric to qualify as an improvement. Default is 0.001. """
@@ -751,11 +759,7 @@ class TrainingConfig:
 			allow_zero= not self.early_stopping
 		))
 
-		if self.monitored_metric not in ["val_loss", "val_accuracy", "val_macrof1"]:
-			raise ValueError(
-				f"Metrica di valutazione non valida: {self.monitored_metric}. "
-				"Opzioni disponibili: ['val_loss', 'val_accuracy', 'val_macrof1']."
-			)
+		check_option(self.monitored_metric, AVAILABLE_MONITORED_METRICS, "monitored_metric")
 
 		if not np.isfinite(self.min_delta) or self.min_delta < 0:
 			raise ValueError("La soglia di miglioramento deve essere finita e non negativa.")
@@ -776,7 +780,7 @@ class TrainingConfig:
 				f"Min delta: {self.min_delta}",
 			])
 
-		return _format_block("[TRAINING]", items)
+		return format_block("[TRAINING]", items)
 
 		# end
 
@@ -785,13 +789,13 @@ class TrainingConfig:
 @dataclass(frozen=True)
 class OptimizerConfig:
 	name: str
-	""" Selected optimizer for training. Default is "AdamW". """
+	""" Selected optimizer for training. Default is "adamw". """
 
 	learning_rate: float
 	""" Learning rate for the optimizer. """
 
 	weight_decay: float
-	""" Weight decay coefficient; AdamW applies decoupled weight decay. """
+	""" Weight decay coefficient; adamw applies decoupled weight decay. """
 
 	epsilon: float
 	""" Numerical stability term for Adam, AdamW and RMSprop. """
@@ -800,10 +804,10 @@ class OptimizerConfig:
 	""" Momentum factor for SGD and RMSprop. """
 
 	beta1: float
-	""" Exponential decay rate for the first moment in Adam and AdamW. """
+	""" Exponential decay rate for the first moment in Adam and adamw. """
 
 	beta2: float
-	""" Exponential decay rate for the second moment in Adam and AdamW. """
+	""" Exponential decay rate for the second moment in Adam and adamw. """
 
 	alpha: float
 	""" Smoothing coefficient for the moving average of squared gradients in RMSprop. Default is 0.99. """
@@ -811,7 +815,7 @@ class OptimizerConfig:
 	@classmethod
 	def from_defaults(cls) -> "OptimizerConfig":
 		return cls(
-			name= "AdamW",
+			name= "adamw",
 			learning_rate= 1e-3,
 			weight_decay= 1e-4,
 			epsilon= 1e-8,
@@ -830,11 +834,7 @@ class OptimizerConfig:
 		)
 
 	def __post_init__(self) -> None:
-		if self.name not in ['Adam', 'AdamW', 'SGD', 'RMSprop']:
-			raise NotImplementedError(
-				f"Tipo di optimizer non supportato: {self.name}. "
-				"Optimizer disponibili: ['Adam', 'AdamW', 'SGD', 'RMSprop']."
-			)
+		check_option(self.name, AVAILABLE_OPTIMIZERS, "name", error_type=NotImplementedError)
 
 		if self.learning_rate <= 0:
 			raise ValueError("Il learning rate deve essere maggiore di zero.")
@@ -860,24 +860,24 @@ class OptimizerConfig:
 			f"Weight decay: {self.weight_decay}",
 		]
 
-		if self.name in ("Adam", "AdamW"):
+		if self.name in ("adam", "adamw"):
 			items.extend([
 				f"Beta1: {self.beta1}",
 				f"Beta2: {self.beta2}",
 				f"Epsilon: {self.epsilon}",
 			])
 
-		elif self.name == "SGD":
+		elif self.name == "sgd":
 			items.append(f"Momentum: {self.momentum}")
 
-		elif self.name == "RMSprop":
+		elif self.name == "rmsprop":
 			items.extend([
 				f"Alpha: {self.alpha}",
 				f"Momentum: {self.momentum}",
 				f"Epsilon: {self.epsilon}",
 			])
 
-		return _format_block("[OPTIMIZER]", items)
+		return format_block("[OPTIMIZER]", items)
 
 		# end
 
@@ -925,12 +925,7 @@ class SchedulerConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		if not isinstance(self.name, str) or self.name not in AVAILABLE_SCHEDULERS:
-			raise ValueError(
-				"Campo 'name' non valido in SchedulerConfig. \n"
-				f"Atteso uno tra {sorted(AVAILABLE_SCHEDULERS)} (usare scheduler=None in FitConfig per disabilitarlo). \n"
-				f"Ricevuto: '{self.name}'."
-			)
+		check_option(self.name, AVAILABLE_SCHEDULERS, "name")
 
 		if self.name == "one_cycle" and (self.max_lr is None or self.max_lr <= 0):
 			raise ValueError("Il valore di 'max_lr' deve essere un float positivo per 'one_cycle'.")
@@ -964,7 +959,55 @@ class SchedulerConfig:
 				f"Gamma: {self.gamma}",
 			])
 
-		return _format_block("[SCHEDULER]", items)
+		return format_block("[SCHEDULER]", items)
+
+		# end
+
+	# end class
+
+@dataclass(frozen=True)
+class FocalLossConfig:
+	""" Parametri specifici per la Focal Loss. """
+
+	focal_alpha: str
+	""" Alpha parameter for the Focal Loss. Default is "class_weights". """
+
+	focal_gamma: float
+	""" Gamma parameter for the Focal Loss, typically between 1 and 5. Default is 2.0. """
+
+	@classmethod
+	def from_defaults(cls) -> "FocalLossConfig":
+		return cls(
+			focal_alpha="class_weights",
+			focal_gamma=2.0,
+		)
+
+		# end
+
+	@classmethod
+	def from_args(cls, args: Namespace) -> "FocalLossConfig":
+		return replace(
+			cls.from_defaults(),
+			**_overrides(cls, args, "model.loss.focal"),
+		)
+
+		# end
+
+	def __post_init__(self) -> None:
+		check_option(self.focal_alpha, AVAILABLE_FOCAL_ALPHAS, "focal_alpha", error_type=NotImplementedError)
+
+		if not np.isfinite(self.focal_gamma) or self.focal_gamma <= 0:
+			raise ValueError(
+				"Il valore di 'focal_gamma' deve essere finito e maggiore di zero per la Focal Loss."
+			)
+
+		# end
+
+	def __repr__(self) -> str:
+		return format_block("[FOCAL]", [
+			f"Alpha: {self.focal_alpha}",
+			f"Gamma: {self.focal_gamma}",
+		])
 
 		# end
 
@@ -973,62 +1016,60 @@ class SchedulerConfig:
 @dataclass(frozen=True)
 class LossConfig:
 	name: str
-	""" Selected loss function for training. Default is "WeightedCrossEntropy". """
+	""" Selected loss function for training. Default is "weighted_cross_entropy". """
 
-	focal_alpha: str | None
-	""" Alpha parameter for the Focal Loss. Default is "class_weights". """
-
-	focal_gamma: float | None
-	""" Gamma parameter for the Focal Loss, typically between 1 and 5. Default is 2.0. """
+	focal: FocalLossConfig | None
+	""" Optional parameters for the Focal Loss (currently disabled: must be None).
+	In partial JSON: omitted or `null` keeps it disabled (`None`); `{}` or a JSON object instantiates `FocalLossConfig` (currently rejected in `__post_init__`). """
 
 	@classmethod
 	def from_defaults(cls) -> "LossConfig":
 		return cls(
-			name= "WeightedCrossEntropy",
-			focal_alpha= "class_weights",
-			focal_gamma= 2.0,
+			name= "weighted_cross_entropy",
+			focal= None
 		)
 
 		# end
 
 	@classmethod
 	def from_args(cls, args: Namespace) -> "LossConfig":
-		return replace(
-			cls.from_defaults(),
-			**_overrides(cls, args, "model.loss"),
+		changes = _overrides(cls, args, "model.loss")
+		has_focal = any(key.startswith("model.loss.focal.") for key in vars(args))
+
+		changes["focal"] = (
+			FocalLossConfig.from_args(args)
+			if has_focal
+			else None
 		)
 
+		return replace(
+			cls.from_defaults(),
+			**changes,
+		)
+
+		# end
+
 	def __post_init__(self) -> None:
-		# if self.name not in ['CrossEntropy', 'WeightedCrossEntropy', 'Focal']:
-		if self.name not in ['CrossEntropy', 'WeightedCrossEntropy']:
-			raise NotImplementedError(
-				f"Loss {self.name} non supportata. "
-				"Loss disponibili: ['CrossEntropy', 'WeightedCrossEntropy']."
-			)
+		check_option(self.name, AVAILABLE_LOSSES, "name", error_type=NotImplementedError)
 
 		# FOCAL LOSS: disabilitata
-		if self.name == "Focal":
-			if self.focal_alpha is None:
-				raise ValueError("Il parametro 'focal_alpha' deve essere specificato per la Focal Loss.")
-
-			if self.focal_alpha not in ["class_weights", "uniform"]:
-				raise NotImplementedError(
-					f"Parametro focal_alpha '{self.focal_alpha}' non supportato. \n"
-					"Opzioni disponibili: ['class_weights', 'uniform']."
-				)
-
-			if self.focal_gamma is None:
-				raise ValueError("Il parametro 'focal_gamma' deve essere specificato per la Focal Loss.")
-
-			if self.focal_gamma <= 0:
-				raise ValueError("Il valore di focal_gamma deve essere maggiore di zero per la Focal Loss.")
+		if self.focal is not None:
+			raise NotImplementedError(
+				"La Focal Loss non è attualmente supportata. \n"
+				f"Loss disponibili: {sorted(AVAILABLE_LOSSES)}."
+			)
+		elif self.name == "focal":
+			raise ValueError("La loss 'focal' richiede una configurazione 'FocalLossConfig'.")
 
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[LOSS]", [
-			f"Name: {self.name}",
-		])
+		items = [f"Name: {self.name}"]
+
+		if self.focal is not None:
+			items.append(repr(self.focal))
+
+		return format_block("[LOSS]", items)
 
 		# end
 
@@ -1073,11 +1114,7 @@ class QuantumConfig:
 		# end
 
 	def __post_init__(self) -> None:
-		if self.simulator not in ["default.qubit"]:
-			raise NotImplementedError(
-				f"Simulatore {self.simulator} non supportato. "
-				"Simulatori disponibili: ['default.qubit']."
-			)
+		check_option(self.simulator, AVAILABLE_QUANTUM_SIMULATORS, "simulator", error_type=NotImplementedError)
 
 		object.__setattr__(self, "n_qubits", check_positive_int(self.n_qubits, 'n_qubits'))
 		object.__setattr__(self, "q_layers", check_positive_int(self.q_layers, 'q_layers'))
@@ -1089,23 +1126,18 @@ class QuantumConfig:
 			)
 			# check_positive_int('n_shots', self.n_shots)
 
-		if self.diff_method not in ("backprop", "parameter-shift"):
-			raise NotImplementedError(
-				f"Metodo di differenziazione '{self.diff_method}' non supportato. \n"
-				"Opzioni disponibili: ['backprop', 'parameter-shift']."
-			)
+		check_option(self.diff_method, AVAILABLE_DIFF_METHODS, "diff_method", error_type=NotImplementedError)
 
 		if self.diff_method == "backprop" and self.n_shots is not None:
 			raise ValueError(
-				"Per il metodo di differenziazione 'backprop', "
-				"il valore di 'n_shots' deve essere None. "
-				"Utilizzare 'parameter-shift'."
+				"Per il metodo di differenziazione 'backprop', il valore di 'n_shots' deve essere None. "
+				"Prova a utilizzare 'parameter-shift'."
 			)
 
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[QUANTUM]", [
+		return format_block("[QUANTUM]", [
 			f"Layers: {self.q_layers}",
 			f"Simulator: {self.simulator}",
 			f"Qubits: {self.n_qubits}",
@@ -1123,7 +1155,8 @@ class FitConfig:
 	""" Optimizer choice and its hyperparameters. """
 
 	scheduler: SchedulerConfig | None
-	""" Learning rate scheduler choice and its hyperparameters. """
+	""" Learning rate scheduler choice and its hyperparameters. Default is None (disabled).
+	In partial JSON: omitted or `null` disables the scheduler (`None`); `{}` or a JSON object enables `SchedulerConfig` from defaults (deriving `max_lr` from `optimizer.learning_rate`) with overrides. """
 
 	loss: LossConfig
 	""" Loss function choice and its specific parameters. """
@@ -1158,10 +1191,10 @@ class FitConfig:
 		sched_repr = (
 			repr(self.scheduler)
 			if self.scheduler is not None
-			else _format_block("[SCHEDULER]", ["None"])
+			else format_block("[SCHEDULER]", ["None"])
 		)
 
-		return _format_block("[FIT]", [
+		return format_block("[FIT]", [
 			repr(self.training),
 			repr(self.optimizer),
 			sched_repr,
@@ -1189,10 +1222,16 @@ class BranchConfig:
 	""" Input preprocessing strategy and masking settings for this branch. """
 
 	fit: FitConfig | None
-	""" Training, optimizer, scheduler, and loss configuration for unimodal training or branch pre-training in multimodal mode. Must be set for unimodal models; may be None for multimodal branches trained jointly. """
+	""" Training, optimizer, scheduler, and loss configuration for unimodal training or branch pre-training in multimodal mode.
+	In partial JSON:
+	- Unimodal: omitted uses `FitConfig.from_defaults()`; `null` is rejected; `{}` or a JSON object applies overrides to defaults.
+	- Multimodal: omitted or `null` sets `fit=None` (no pre-training); `{}` or a JSON object instantiates `FitConfig` (currently rejected in `ModelConfig.__post_init__` because pre-training is disabled). """
 
 	quantum: QuantumConfig | None
-	""" A custom object containing the quantum configuration for the model. Whether the model uses a quantum configuration or not is determined by "is_quantum" property. """
+	""" Quantum circuit configuration for quantum models (determined by `is_quantum`).
+	In partial JSON:
+	- Classical branch: omitted or `null` keeps `None`; a JSON object is rejected.
+	- Quantum branch: omitted or `null` uses `QuantumConfig.from_defaults()`; `{}` or a JSON object applies overrides to defaults. """
 
 	@classmethod
 	def from_defaults(cls) -> "BranchConfig":
@@ -1257,13 +1296,7 @@ class BranchConfig:
 		if self.fit is not None and not isinstance(self.fit, FitConfig):
 			raise ValueError("Il campo 'fit' del branch deve essere un oggetto FitConfig o None.")
 
-		if \
-			not isinstance(self.input_kind, str) \
-			or self.input_kind not in AVAILABLE_INPUT_KINDS:
-			raise ValueError(
-				f"Rappresentazione '{self.input_kind}' non riconosciuta. "
-				f"Opzioni disponibili: {sorted(AVAILABLE_INPUT_KINDS)}"
-			)
+		check_option(self.input_kind, AVAILABLE_INPUT_KINDS, "input_kind")
 
 		if not isinstance(self.name, str):
 			raise ValueError(
@@ -1300,7 +1333,7 @@ class BranchConfig:
 			if getattr(model_class, "embedding", None) == "amplitude" and self.quantum.diff_method != "backprop":
 				raise NotImplementedError(
 					f"Il modello '{self.architecture}' usa AmplitudeEmbedding con un encoder classico addestrabile. \n"
-					"La combinazione con parameter-shift non è supportata. "
+					"La combinazione con 'parameter-shift' non è supportata. "
 					"Prova a utilizzare diff_method='backprop' con n_shots=None."
 				)
 
@@ -1320,7 +1353,7 @@ class BranchConfig:
 		if self.is_quantum:
 			items.append(repr(self.quantum))
 
-		return _format_block(f"[BRANCH: {self.name}]", items)
+		return format_block(f"[BRANCH: {self.name}]", items)
 
 		# end
 
@@ -1343,7 +1376,8 @@ class FusionConfig:
 	""" Strategy used to independently normalize each branch's feature vector before applying fusion strategy. """
 
 	fine_tuning: FitConfig | None
-	""" Configuration for the optional fine-tuning stage performed after joint multimodal training. During this stage, all branch encoders are frozen and only the fusion classifier is further trained on the latent features extracted from the branches. If None, no fine-tuning stage is executed. """
+	""" Configuration for the optional fine-tuning stage performed after joint multimodal training. During this stage, all branch encoders are frozen and only the fusion classifier is further trained on the latent features extracted from the branches.
+	In partial JSON: omitted or `null` disables fine-tuning (`None`); `{}` or a JSON object enables it using `FitConfig.from_defaults()` with overrides. """
 
 	@classmethod
 	def from_defaults(cls) -> "FusionConfig":
@@ -1367,11 +1401,7 @@ class FusionConfig:
 		if self.fine_tuning is not None and not isinstance(self.fine_tuning, FitConfig):
 			raise ValueError("Il campo 'fine_tuning' della fusione deve essere un oggetto FitConfig o None.")
 
-		if self.strategy not in ['concat']:
-			raise NotImplementedError(
-				f"Strategia di fusione '{self.strategy}' non supportata. "
-				"Strategie disponibili: ['concat']"
-			)
+		check_option(self.strategy, AVAILABLE_FUSION_STRATEGIES, "strategy", error_type=NotImplementedError)
 
 		object.__setattr__(self, "hidden_dim", check_positive_int(self.hidden_dim, "hidden_dim", allow_none=True))
 
@@ -1387,15 +1417,7 @@ class FusionConfig:
 				f"Ricevuto: {self.dropout}"
 			)
 
-		if self.feature_normalization is not None:
-			if \
-				not isinstance(self.feature_normalization, str) \
-				or self.feature_normalization not in AVAILABLE_FEATURE_NORMALIZATIONS:
-				raise ValueError(
-					"Campo 'feature_normalization' non valido in FusionConfig. \n"
-					f"Atteso: None oppure uno tra {sorted(AVAILABLE_FEATURE_NORMALIZATIONS)}. \n"
-					f"Ricevuto: '{self.feature_normalization}' (type='{type(self.feature_normalization).__name__}')."
-				)
+		check_option(self.feature_normalization, AVAILABLE_FEATURE_NORMALIZATIONS, "feature_normalization", allow_none=True)
 
 		# end
 
@@ -1414,12 +1436,12 @@ class FusionConfig:
 		items.append(f"Feature normalization: {norm_str}")
 
 		if self.fine_tuning is not None:
-			items.append(_format_block(
+			items.append(format_block(
 				"[FINE TUNING]",
 				[repr(self.fine_tuning)]
 			))
 
-		return _format_block("[FUSION]", items)
+		return format_block("[FUSION]", items)
 
 		# end
 
@@ -1436,10 +1458,16 @@ class ModelConfig:
 	""" Non-empty tuple of BranchConfig instances representing the input-processing branches of the model. """
 
 	joint: FitConfig | None
-	""" Training, optimizer, scheduler, and loss configuration for the joint multimodal training stage. Must be None for unimodal models and a FitConfig instance for multimodal models. """
+	""" Training, optimizer, scheduler, and loss configuration for the joint multimodal training stage.
+	In partial JSON:
+	- Unimodal: omitted or `null` keeps `None`; a JSON object is rejected.
+	- Multimodal: omitted uses `FitConfig.from_defaults()`; `null` is rejected; `{}` or a JSON object applies overrides to defaults. """
 
 	fusion: FusionConfig | None
-	""" Configuration of the fusion head and optional fine-tuning stage for multimodal models. Must be None for unimodal models. """
+	""" Configuration of the fusion head and optional fine-tuning stage for multimodal models.
+	In partial JSON:
+	- Unimodal: omitted or `null` keeps `None`; a JSON object is rejected.
+	- Multimodal: omitted uses `FusionConfig.from_defaults()`; `null` is rejected; `{}` or a JSON object applies overrides to defaults. """
 
 	@classmethod
 	def from_defaults(cls) -> "ModelConfig":
@@ -1638,12 +1666,12 @@ class ModelConfig:
 		items = [repr(branch) for branch in self.branches]
 
 		if self.joint is not None:
-			items.append(_format_block("[JOINT]", [repr(self.joint)]))
+			items.append(format_block("[JOINT]", [repr(self.joint)]))
 
 		if self.fusion is not None:
 			items.append(repr(self.fusion))
 
-		return _format_block("[MODEL]", items)
+		return format_block("[MODEL]", items)
 
 		# end
 
@@ -1697,7 +1725,7 @@ class FlagsConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[FLAGS]", [
+		return format_block("[FLAGS]", [
 			f"Print debug? {self.debug}",
 			f"Print debug in traffic converter? {self.debug_cycle}",
 			f"Save output? {self.save_output}",
@@ -1888,7 +1916,7 @@ class LaunchConfig:
 		if self.flows_to_inspect is not None:
 			items.append(f"Flows to inspect: {', '.join(map(str, self.flows_to_inspect))}")
 
-		return _format_block("[LAUNCH]", items)
+		return format_block("[LAUNCH]", items)
 
 		# end
 
@@ -1942,7 +1970,7 @@ class EnvironmentConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[ENVIRONMENT]", [
+		return format_block("[ENVIRONMENT]", [
 			f"torch_version = {self.torch_version}",
 			f"numpy_version = {self.numpy_version}",
 			f"pandas_version = {self.pandas_version}",
@@ -2058,6 +2086,45 @@ class SessionConfig:
 		def _build_fit(fit_dict: dict, name: str) -> FitConfig:
 
 			#	--------------------------------------------------------	#
+			#	Helper locale per costruire LossConfig (in entrambi i rami).
+
+			def _build_loss(loss_dict: dict) -> LossConfig:
+				if not isinstance(loss_dict, dict):
+					raise ValueError(f"La sezione '{name}.loss' deve essere un oggetto JSON.")
+
+				focal_dict = loss_dict.get("focal")
+				if not partial:
+					if "focal" not in loss_dict:
+						raise ValueError(f"Chiave mancante nella sezione '{name}.loss': ['focal']")
+
+					if focal_dict is None:
+						focal = None
+					elif isinstance(focal_dict, dict):
+						focal = _instantiate(FocalLossConfig, focal_dict, f"{name}.loss.focal")
+					else:
+						raise ValueError(f"La sezione '{name}.loss.focal' deve essere un oggetto JSON o null.")
+
+					loss_overrides = {k: v for k, v in loss_dict.items() if k != "focal"}
+					return _instantiate(LossConfig, {**loss_overrides, "focal": focal}, f"{name}.loss")
+
+				# partial=True: omesso -> default (None), null -> None, dict -> FocalLossConfig.
+				if "focal" not in loss_dict or focal_dict is None:
+					focal = None
+				elif isinstance(focal_dict, dict):
+					focal = _apply_overrides(FocalLossConfig.from_defaults(), focal_dict, f"{name}.loss.focal")
+				else:
+					raise ValueError(f"La sezione '{name}.loss.focal' deve essere un oggetto JSON o null.")
+
+				loss_overrides = {k: v for k, v in loss_dict.items() if k != "focal"}
+				return _apply_overrides(
+					fit_defaults.loss,
+					{**loss_overrides, "focal": focal},
+					f"{name}.loss",
+				)
+
+				# end _build_loss
+
+			#	--------------------------------------------------------	#
 			#	Validazione dell'input.
 
 			if not isinstance(fit_dict, dict):
@@ -2094,7 +2161,7 @@ class SessionConfig:
 					training= _instantiate(TrainingConfig, fit_dict["training"], f"{name}.training"),
 					optimizer= _instantiate(OptimizerConfig, fit_dict["optimizer"], f"{name}.optimizer"),
 					scheduler= scheduler,
-					loss= _instantiate(LossConfig, fit_dict["loss"], f"{name}.loss"),
+					loss= _build_loss(fit_dict["loss"]),
 				)
 
 			#	--------------------------------------------------------	#
@@ -2139,7 +2206,7 @@ class SessionConfig:
 				),
 				optimizer= optimizer,
 				scheduler= scheduler,
-				loss= _apply_overrides(fit_defaults.loss, loss_dict, f"{name}.loss"),
+				loss= _build_loss(loss_dict),
 			)
 
 			# end _build_fit
@@ -2309,14 +2376,20 @@ class SessionConfig:
 							f"{sorted(missing_sections)}"
 						)
 
-					traffic_filters = _instantiate(
-						TrafficFiltersConfig, traffic_dict["filters"], "traffic.filters"
-					)
+					filters_dict = traffic_dict["filters"]
+					if filters_dict is None:
+						traffic_filters = None
+					elif isinstance(filters_dict, dict):
+						traffic_filters = _instantiate(
+							TrafficFiltersConfig, filters_dict, "traffic.filters"
+						)
+					else:
+						raise ValueError("La sezione 'traffic.filters' deve essere un oggetto JSON o null.")
 
 					traffic = TrafficConfig(
-						mtu=traffic_dict["mtu"],
-						bin_size=traffic_dict["bin_size"],
-						filters=traffic_filters,
+						mtu= traffic_dict["mtu"],
+						bin_size= traffic_dict["bin_size"],
+						filters= traffic_filters,
 					)
 
 				# Caricamento parziale: integra i valori mancanti partendo dai default.
@@ -2326,14 +2399,19 @@ class SessionConfig:
 					traffic_defaults = TrafficConfig.from_defaults()
 
 					# Estrae e convalida i valori dei filtri dal dizionario.
-					filters_dict = traffic_dict.get("filters", {})
-					if not isinstance(filters_dict, dict):
-						raise ValueError("La sezione 'traffic.filters' deve essere un oggetto JSON.")
+					filters_dict = traffic_dict.get("filters", None)
 
 					# Aggiorna i filtri di traffico con gli eventuali override specificati.
-					traffic_filters = _apply_overrides(
-						traffic_defaults.filters, filters_dict, "traffic.filters"
-					)
+					if "filters" not in traffic_dict or filters_dict is None:
+						traffic_filters = None
+					elif isinstance(filters_dict, dict):
+						traffic_filters = _apply_overrides(
+							TrafficFiltersConfig.from_defaults(),
+							filters_dict,
+							"traffic.filters",
+						)
+					else:
+						raise ValueError("La sezione 'traffic.filters' deve essere un oggetto JSON o null.")
 
 					# Esclude 'filters' dal dizionario per evitare conflitti di argomenti nel replace() successivo.
 					traffic_overrides = {k: v for k, v in traffic_dict.items() if k != "filters"}
@@ -2519,7 +2597,7 @@ class SessionConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[SESSION INFORMATION]", [
+		return format_block("[SESSION INFORMATION]", [
 			repr(self.traffic),
 			repr(self.kfold),
 			repr(self.model),
@@ -2692,7 +2770,7 @@ class RuntimeConfig:
 		if self.flags.debug:
 			items.append(repr(self.environment))
 
-		return _format_block("[RUNTIME INFORMATION]", items)
+		return format_block("[RUNTIME INFORMATION]", items)
 
 		# end
 
@@ -2836,11 +2914,7 @@ class ExecutionConfig:
 			if not isinstance(value, str) or not value.strip():
 				raise ValueError(f"Valore mancante o non valido: {name}.")
 
-		if self.classical_dtype not in ("torch.float32", "torch.float64"):
-			raise ValueError(
-				f"Tipo di precisione '{self.classical_dtype}' non valido. \n"
-				f"Opzioni disponibili: ['torch.float32', 'torch.float64']."
-			)
+		check_option(self.classical_dtype, AVAILABLE_CLASSICAL_DTYPES, "classical_dtype")
 
 		if self.classical_device.split(":")[0] == "mps" and self.classical_dtype != "torch.float32":
 			raise ValueError("Il dispositivo MPS supporta solo il tipo di dato torch.float32.")
@@ -2848,7 +2922,7 @@ class ExecutionConfig:
 		# end
 
 	def __repr__(self) -> str:
-		return _format_block("[EXECUTION INFORMATION]", [
+		return format_block("[EXECUTION INFORMATION]", [
 			f"ID: {self.session_id}",
 			f"Classic branch: {self.classical_device} | {self.classical_dtype}",
 			f"Quantum branch: {self.quantum_device} | {self.quantum_dtype}",

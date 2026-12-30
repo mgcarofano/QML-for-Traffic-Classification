@@ -414,7 +414,7 @@ def mirage_pickle_converter(
 	}
 
 	min_packets = min_dim = min_duration = None
-	if sc.traffic.filters:
+	if sc.traffic.filters is not None:
 		# Numero minimo di pacchetti che una finestra deve contenere per essere considerata valida.
 		min_packets = sc.traffic.filters.min_packets
 
@@ -423,6 +423,8 @@ def mirage_pickle_converter(
 
 		# Durata minima in millisecondi che una finestra deve coprire per essere considerata valida.
 		min_duration = sc.traffic.filters.min_duration
+
+		# end if
 
 	if rc.flags.debug:
 		print(f"[DEBUG] Parametri di filtro\n")
@@ -937,16 +939,9 @@ def build_scaler(
 	):
 	"""Costruisce (o recupera dal checkpoint) lo scaler per un singolo branch sul fold corrente.
 
-	Supporta le strategie `MinMax`, `Log1p` e `Identity`. Per sequenze 3D (`packets`)
-	adatta uno scaler per ciascuna feature sull'ultima dimensione; per immagini 4D
-	(`histograms`) adatta un unico scaler globale (`n_features = 1`) così da
-	preservare la geometria 2D e le proporzioni relative tra i bin.
+	Supporta le strategie `min_max`, `log1p` e `identity`. Per sequenze 3D (`packets`) adatta uno scaler per ciascuna feature sull'ultima dimensione; per immagini 4D (`histograms`) adatta un unico scaler globale (`n_features = 1`) così da preservare la geometria 2D e le proporzioni relative tra i bin.
 
-	In modalità valutazione (`exec_mode_train=False`), lo scaler viene letto da
-	`fold_scaler_path`. Se il file manca, viene sollevato `FileNotFoundError` a meno
-	che `rc.flags.allow_artifact_rebuild` sia `True`: solo in quel caso lo scaler
-	viene rigenerato dai dati correnti e salvato in `save_path` (se valorizzato e
-	non in modalità diagnostica), senza sovrascrivere il checkpoint originale.
+	In modalità valutazione (`exec_mode_train=False`), lo scaler viene letto da `fold_scaler_path`. Se il file manca, viene sollevato `FileNotFoundError` a meno che `rc.flags.allow_artifact_rebuild` sia `True`: solo in quel caso lo scaler viene rigenerato dai dati correnti e salvato in `save_path` (se valorizzato e non in modalità diagnostica), senza sovrascrivere il checkpoint originale.
 
 	Args:
 		X_train (np.ndarray): Array dei campioni di training per la rappresentazione del branch.
@@ -958,7 +953,7 @@ def build_scaler(
 
 	Raises:
 		FileNotFoundError: In modalità valutazione, se lo scaler del checkpoint non è presente e `rc.flags.allow_artifact_rebuild` è `False`.
-		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata, non è compatibile con il numero di feature del training set, o se la strategia è `Log1p` e i dati di training contengono valori `<= -1`.
+		ValueError: Se lo scaler caricato non corrisponde alla strategia di preprocessing selezionata, non è compatibile con il numero di feature del training set, o se la strategia è `log1p` e i dati di training contengono valori `<= -1`.
 
 	Returns:
 		Scaler adattato sui dati di training del branch (`MinMaxScaler` o `FunctionTransformer`).
@@ -978,17 +973,17 @@ def build_scaler(
 	scaler = None
 
 	check_minmax = lambda scaler: \
-		preprocessing.strategy == "MinMax" and \
+		preprocessing.strategy == "min_max" and \
 		not isinstance(scaler, MinMaxScaler)
 
 	check_log1p = lambda scaler: \
-		preprocessing.strategy == "Log1p" and (
+		preprocessing.strategy == "log1p" and (
 			not isinstance(scaler, FunctionTransformer) or
 			scaler.func is not np.log1p
 		)
 
 	check_identity = lambda scaler: \
-		preprocessing.strategy == "Identity" and (
+		preprocessing.strategy == "identity" and (
 			not isinstance(scaler, FunctionTransformer) or
 			scaler.func is not None
 		)
@@ -1006,19 +1001,19 @@ def build_scaler(
 			if check_minmax(scaler):
 				raise ValueError(
 					"Errore nel caricamento dello scaler: \n"
-					"Lo scaler caricato non corrisponde alla strategia di preprocessing MinMax."
+					"Lo scaler caricato non corrisponde alla strategia di preprocessing 'min_max'."
 				)
 
 			if check_log1p(scaler):
 				raise ValueError(
 					"Errore nel caricamento dello scaler: \n"
-					"Lo scaler caricato non corrisponde alla strategia di preprocessing Log1p."
+					"Lo scaler caricato non corrisponde alla strategia di preprocessing 'log1p'."
 				)
 
 			if check_identity(scaler):
 				raise ValueError(
 					"Errore nel caricamento dello scaler: \n"
-					"Lo scaler caricato non corrisponde alla strategia di preprocessing Identity."
+					"Lo scaler caricato non corrisponde alla strategia di preprocessing 'identity'."
 				)
 
 			if getattr(scaler, "n_features_in_", None) != n_features:
@@ -1049,14 +1044,14 @@ def build_scaler(
 	if scaler is None:
 
 		# I possibili valori per 'preprocessing.strategy' sono già controllati in PreprocessingConfig.
-		if preprocessing.strategy == "MinMax":
+		if preprocessing.strategy == "min_max":
 			scaler = MinMaxScaler(feature_range=(0, 1))
 
-		elif preprocessing.strategy == "Log1p":
+		elif preprocessing.strategy == "log1p":
 			# Esalta i bin con pochi pacchetti rispetto ai burst dominanti.
 			scaler = FunctionTransformer(func=np.log1p, validate=True)
 
-		elif preprocessing.strategy == "Identity":
+		elif preprocessing.strategy == "identity":
 			# Mantiene inalterati i valori della rappresentazione originale (es. FlowPic già normalizzato).
 			scaler = FunctionTransformer(func=None, validate=True)
 
@@ -1066,10 +1061,10 @@ def build_scaler(
 		else:
 			fit_data = X_train.reshape(-1, n_features)
 
-		# Verifica del dominio di Log1p prima del fit: np.log1p(x) è definita e finita solo per x > -1.
-		if preprocessing.strategy == "Log1p" and np.any(fit_data <= -1.0):
+		# Verifica del dominio prima del fit: np.log1p(x) è definita e finita solo per x > -1.
+		if preprocessing.strategy == "log1p" and np.any(fit_data <= -1.0):
 			raise ValueError(
-				"Errore nel preprocessing 'Log1p': \n"
+				"Errore nel preprocessing 'log1p': \n"
 				"Il training set contiene valori <= -1 (es. feature direzionale in {-1, +1})."
 			)
 
@@ -1107,7 +1102,7 @@ def apply_data_preprocessing(
 	Raises:
 		ValueError: Se lo scaler altera la shape dell'input.
 		ValueError: Se vengono rilevati valori non finiti.
-		ValueError: Se vengono rilevati valori <= -1 con strategia 'Log1p'.
+		ValueError: Se vengono rilevati valori <= -1 con strategia 'log1p'.
 
 	Returns:
 		np.ndarray: Array float32 preprocessato, con la stessa forma dell'input.
@@ -1119,10 +1114,10 @@ def apply_data_preprocessing(
 	width = 1 if X.ndim == 4 else X.shape[-1]
 
 	#	----------------------------------------------------------------	#
-	#	CASO SPECIALE: Identity senza mascheramento
+	#	CASO SPECIALE: 'identity' senza mascheramento
 	#	Nessuna trasformazione né copia superflua (lo scaler non viene chiamato).
 
-	if preprocessing.strategy == "Identity" and not (lengths is not None and preprocessing.apply_length_mask):
+	if preprocessing.strategy == "identity" and not (lengths is not None and preprocessing.apply_length_mask):
 		if not np.isfinite(X).all():
 			raise ValueError(
 				"Errore nell'applicazione del preprocessing: \n"
@@ -1137,9 +1132,9 @@ def apply_data_preprocessing(
 		valid = np.arange(height)[None, :] < lengths[:, None]
 		data_to_transform = X[valid]
 
-		if preprocessing.strategy == "Log1p" and np.any(data_to_transform <= -1.0):
+		if preprocessing.strategy == "log1p" and np.any(data_to_transform <= -1.0):
 			raise ValueError(
-				"Errore nel preprocessing 'Log1p': \n"
+				"Errore nel preprocessing 'log1p': \n"
 				"Rilevati valori <= -1 nelle posizioni valide prima della trasformazione."
 			)
 
@@ -1167,9 +1162,9 @@ def apply_data_preprocessing(
 	else:
 		data_to_transform = X.reshape(-1, width)
 
-		if preprocessing.strategy == "Log1p" and np.any(data_to_transform <= -1.0):
+		if preprocessing.strategy == "log1p" and np.any(data_to_transform <= -1.0):
 			raise ValueError(
-				"Errore nel preprocessing 'Log1p': \n"
+				"Errore nel preprocessing 'log1p': \n"
 				"Rilevati valori <= -1 prima della trasformazione."
 			)
 

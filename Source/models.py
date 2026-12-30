@@ -21,57 +21,20 @@ import torch
 import torch.nn as nn
 import pennylane as qml
 
+from Source.constants import \
+	AVAILABLE_INPUT_KINDS, \
+	AVAILABLE_ENCODERS, \
+	AVAILABLE_EMBEDDINGS, \
+	AVAILABLE_QUANTUM_SIMULATORS
+
+from Source.utils import check_option
+
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
 	from Source.configuration import SessionConfig
 
 #	####################################################################	#
-#	Funzioni di compatibilità con checkpoint legacy
-
-def is_legacy_checkpoint(weights) -> bool:
-	"""Verifica se il checkpoint fornito utilizza layer non compatibili con il formato corrente del modello.
-
-	Args:
-		weights (dict): Dizionario dei pesi caricato da un checkpoint.
-
-	Returns:
-		bool
-	"""
-
-	legacy_prefixes = ("dense1.", "q_layer.", "dense2.", "fc.")
-	return any(k.startswith(legacy_prefixes) for k in weights)
-
-	# end
-
-def migrate_legacy_weights(weights) -> dict:
-	"""Converte uno `state_dict` legacy nel formato corrente del modello.
-
-	Rinomina le chiavi dei layer provenienti da checkpoint precedenti alla ristrutturazione dell'architettura (`dense1`, `q_layer`, `dense2`) nelle corrispondenti chiavi attuali (`input_adapter`, `processing_block`, `classifier`) e aggiunge il parametro `processing_block.logit_scale` se assente. Se il dizionario non contiene chiavi legacy, lo restituisce invariato.
-
-	Args:
-		weights (dict): Dizionario dei pesi caricato da un checkpoint.
-
-	Returns:
-		dict: Dizionario dei pesi con le chiavi del formato corrente.
-	"""
-
-	# Mapping delle chiavi legacy ai nomi attuali dei layer.
-	_LEGACY_KEY_MAP = {
-		"dense1.weight":	"input_adapter.0.weight",
-		"dense1.bias":		"input_adapter.0.bias",
-		"q_layer.weights":	"processing_block.torch_layer.weights",
-		"dense2.weight":	"classifier.weight",
-		"dense2.bias":		"classifier.bias",
-		"fc.weight":		"classifier.weight",
-		"fc.bias":			"classifier.bias",
-	}
-
-	# Rinomina le chiavi solo se presenti (le altre restano invariate).
-	migrated = {_LEGACY_KEY_MAP.get(k, k): v for k, v in weights.items()}
-
-	return migrated
-
-	# end
+# Compatibilità dei checkpoint correnti
 
 def add_missing_logit_scale(model, weights: dict, value: float = 1.0) -> dict:
 	"""Aggiunge il layer 'logit_scale' se il modello lo prevede ma il checkpoint non lo contiene.
@@ -97,7 +60,7 @@ def add_missing_logit_scale(model, weights: dict, value: float = 1.0) -> dict:
 	# end
 
 def swap_groupnorm_to_batchnorm(model: nn.Module, weights: dict) -> list[str]:
-	"""Ripristina BatchNorm2d per checkpoint legacy.
+	"""Ripristina BatchNorm2d per checkpoint con statistiche salvate.
 
 	Args:
 		model (nn.Module): Il modello corrente.
@@ -168,9 +131,8 @@ def check_model_compatibility(model, weights):
 			problems.append(f'{label}:\n  ' + '\n  '.join(values))
 
 	if problems:
-		legacy_mode_str = "legacy" if getattr(model, "is_legacy", False) else "current"
 		raise RuntimeError(
-			f"Errore durante il caricamento del modello: {type(model).__name__} ({legacy_mode_str}) \n"
+			f"Errore durante il caricamento del modello: {type(model).__name__} \n"
 			+ '\n'.join(problems)
 		)
 
@@ -257,19 +219,19 @@ def select_quantum_device(dev_name, n_qubits, random_seed):
 	elif dev_name.startswith("fake"):
 		raise NotImplementedError(
 			"Fake quantum devices are not yet supported. \n"
-			f"Available devices are: ['default.qubit']"
+			f"Available devices are: {sorted(AVAILABLE_QUANTUM_SIMULATORS)}"
 		)
 
 	elif dev_name.startswith("ibm"):
 		raise NotImplementedError(
 			"IBM quantum devices are not yet supported. \n"
-			f"Available devices are: ['default.qubit']"
+			f"Available devices are: {sorted(AVAILABLE_QUANTUM_SIMULATORS)}"
 		)
 
 	else:
 		raise NotImplementedError(
 			f"Quantum device '{dev_name}' is not supported. \n"
-			f"Available devices are: ['default.qubit']"
+			f"Available devices are: {sorted(AVAILABLE_QUANTUM_SIMULATORS)}"
 		)
 
 	# end
@@ -336,33 +298,9 @@ def build_branches_dict(branches: dict[str, nn.Module]) -> nn.ModuleDict:
 #	####################################################################	#
 #	Definizione delle classi base per i modelli
 
-AVAILABLE_INPUT_KINDS: frozenset[str] = frozenset({
-	"packets",
-	"histograms",
-})
-
-AVAILABLE_ENCODERS: frozenset[str] = frozenset({
-	"dense",
-	"cnn1d",
-	"cnn2d_lstm",
-	"resnet",
-})
-
-AVAILABLE_FEATURE_NORMALIZATIONS: frozenset[str] = frozenset({
-	"l2",
-	"layernorm",
-})
-
-AVAILABLE_SCHEDULERS: frozenset[str] = frozenset({
-	"one_cycle",
-	"linear",
-	"step"
-})
-
 class _BaseModel(nn.Module):
 	"""Base PyTorch con validazione dei metadati comuni."""
 
-	is_legacy : bool = False
 	is_quantum : bool = False
 	apply_length_mask : bool = True
 
@@ -411,18 +349,7 @@ class _BaseModel(nn.Module):
 			)
 
 		encoder_type = self.__dict__.get("encoder_type")
-		if not isinstance(encoder_type, str):
-			raise TypeError(
-				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
-				f"Devi dichiarare esplicitamente 'encoder_type' come stringa."
-			)
-
-		if encoder_type not in AVAILABLE_ENCODERS:
-			raise ValueError(
-				f"Errore nella costruzione della classe modello '{self.__name__}': \n"
-				f"Ricevuto valore per 'encoder_type' non valido: {encoder_type!r}.\n"
-				f"Encoder disponibili: {sorted(AVAILABLE_ENCODERS)}"
-			)
+		check_option(encoder_type, AVAILABLE_ENCODERS, "encoder_type", error_type=NotImplementedError)
 
 		# end
 
@@ -852,8 +779,7 @@ class QuantumBlock(nn.Module):
 
 		super().__init__()
 
-		if embedding not in ['amplitude', 'angle']:
-			raise ValueError("Il tipo di embedding deve essere 'amplitude' o 'angle'.")
+		check_option(embedding, AVAILABLE_EMBEDDINGS, "embedding")
 		self.embedding = embedding
 
 		# Controllo già eseguito in configuration.py
@@ -1253,75 +1179,6 @@ MODEL_REGISTRY = {
 	"ange_probs": AngeDenseModel,
 	"hybrid_ange_probs": AngeCNNLSTMModel,
 }
-
-def select_model_legacy(
-		model_name: str,
-		n_features: int, n_packets: int, num_classes: int,
-		n_layers: int, n_qubits: int, n_shots: int, dev_name: str,
-		random_seed: int
-	):
-	"""Seleziona e restituisce il modello specificato.
-
-	Args:
-		model_name (str): Nome del modello da selezionare.
-		n_features (int): Numero di feature per pacchetto.
-		n_packets (int): Numero di pacchetti nell'input.
-		num_classes (int): Numero di classi per la classificazione.
-		n_layers (int): Numero di layer nel circuito quantistico (se applicabile).
-		n_qubits (int): Numero di qubit nel circuito quantistico (se applicabile).
-		n_shots (int): Numero di ripetizioni per il circuito quantistico (se applicabile).
-		dev_name (str): Nome del dispositivo quantistico (se applicabile).
-		random_seed (int): Seed per la generazione casuale (se applicabile).
-
-	Raises:
-		NotImplementedError: Se il modello specificato non è implementato.
-
-	Returns:
-		tuple: il modello selezionato.
-	"""
-
-	#   -----------------------------------------------------------------   #
-	#   Modelli quantistici.
-
-	if model_name == "ampe_fixed_probs":
-		from Source.extra_models.quantum_models import AmpeDenseModel as QModel
-		model = QModel(
-			n_features, n_packets, num_classes,
-			n_layers, n_qubits, n_shots,
-			random_seed, dev_name,
-		)
-
-	elif model_name == "ange_probs":
-		from Source.extra_models.quantum_models import AngeDenseModel as QModel
-		model = QModel(
-			n_features, n_packets, num_classes,
-			n_layers, n_qubits, n_shots,
-			random_seed, dev_name,
-		)
-
-	#   -----------------------------------------------------------------   #
-	#   Modelli classici.
-
-	elif model_name == "traffic":
-		from Source.extra_models.classic_models import TrafficCNN as CModel
-		model = CModel(n_features, n_packets, num_classes)
-
-	elif model_name == "baseline":
-		from Source.extra_models.classic_models import CNNLSTMModel as CModel
-		model = CModel(n_features, n_packets, num_classes)
-
-	#   -----------------------------------------------------------------   #
-	#   Modello non riconosciuto.
-
-	else:
-		raise NotImplementedError(f"Modello non riconosciuto: {model_name}")
-
-	#   -----------------------------------------------------------------   #
-	#   Ritorno del modello selezionato.
-
-	return model
-
-	# end
 
 def select_branch():
 	pass
