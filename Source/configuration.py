@@ -15,20 +15,31 @@ from argparse import ArgumentParser, Namespace, SUPPRESS, BooleanOptionalAction
 from typing import get_args, get_origin, get_type_hints
 
 from Source.models import MODEL_REGISTRY
-from Source.utils import check_positive_int, check_option, format_block
+from Source.utils import check_positive_int, check_option, check_keys, format_block
 from Source.constants import (
-    AVAILABLE_CLASSICAL_DTYPES,
-    AVAILABLE_DIFF_METHODS,
-    AVAILABLE_FEATURE_NORMALIZATIONS,
-    AVAILABLE_FOCAL_ALPHAS,
-    AVAILABLE_FUSION_STRATEGIES,
-    AVAILABLE_INPUT_KINDS,
-    AVAILABLE_LOSSES,
-    AVAILABLE_MONITORED_METRICS,
-    AVAILABLE_OPTIMIZERS,
-    AVAILABLE_PREPROCESSING_STRATEGIES,
-    AVAILABLE_QUANTUM_SIMULATORS,
-    AVAILABLE_SCHEDULERS,
+	AVAILABLE_CLASSICAL_DTYPES,
+	AVAILABLE_DIFF_METHODS,
+	AVAILABLE_FEATURE_NORMALIZATIONS,
+	AVAILABLE_FOCAL_ALPHAS,
+	AVAILABLE_FUSION_STRATEGIES,
+	AVAILABLE_INPUT_KINDS,
+	AVAILABLE_LOSSES,
+	AVAILABLE_MONITORED_METRICS,
+	AVAILABLE_OPTIMIZERS,
+	AVAILABLE_PREPROCESSING_STRATEGIES,
+	AVAILABLE_QUANTUM_SIMULATORS,
+	AVAILABLE_REQUESTED_DEVICES,
+	AVAILABLE_SCHEDULERS,
+)
+from Source.constants import (
+	REQUIRED_BRANCH_KEYS,
+	REQUIRED_EXECUTION_KEYS,
+	REQUIRED_FIT_KEYS,
+	REQUIRED_RUNTIME_SECTIONS,
+	REQUIRED_SESSION_SECTIONS,
+	REQUIRED_TRAFFIC_KEYS,
+	ALLOWED_BRANCH_KEYS,
+	ALLOWED_MODEL_SECTIONS,
 )
 
 from math import isclose
@@ -1769,7 +1780,7 @@ class LaunchConfig:
 			dataset= "Dataset/originals/2019/app/mirage2019_LOPEZ_lopez_lopez_100P_4F_APP_xST_PAD_metadata.pickle",
 			exec_mode_train= True,
 			requested_device= "auto",
-			requested_dtype= "float32",
+			requested_dtype= "torch.float32",
 			requested_config= "",
 			random_seed= int(time.time()),
 			flows_to_inspect= None,
@@ -1801,6 +1812,8 @@ class LaunchConfig:
 		Returns:
 			torch.device: Il dispositivo da utilizzare per il calcolo.
 		"""
+
+		check_option(self.requested_device, AVAILABLE_REQUESTED_DEVICES, "requested_device", error_type=NotImplementedError)
 
 		#	################################################################	#
 		#	CASO SPECIALE: risoluzione automatica del dispositivo.
@@ -1843,12 +1856,6 @@ class LaunchConfig:
 
 			device = torch.device("cuda", index)
 
-		elif device.type != "cpu":
-			raise NotImplementedError(
-				f"Dispositivo {self.requested_device} non supportato. \n"
-				f"Dispositivi validi: ['auto', 'cpu', 'cuda[:index]', 'mps']."
-			)
-
 		return device
 
 		# end
@@ -1863,15 +1870,12 @@ class LaunchConfig:
 			torch.dtype: Il tipo di dato da utilizzare per il calcolo.
 		"""
 
-		if self.requested_dtype == "float32":
+		check_option(self.requested_dtype, AVAILABLE_CLASSICAL_DTYPES, "requested_dtype", error_type=NotImplementedError)
+
+		if self.requested_dtype == "torch.float32":
 			return torch.float32
-		elif self.requested_dtype == "float64":
+		elif self.requested_dtype == "torch.float64":
 			return torch.float64
-		else:
-			raise NotImplementedError(
-				f"Tipo di dato '{self.requested_dtype}' non supportato. \n"
-				f"Opzioni disponibili: ['float32', 'float64']."
-			)
 
 		# end
 
@@ -1888,8 +1892,8 @@ class LaunchConfig:
 		if not self.exec_mode_train and self.source_session_id is None:
 			raise ValueError("La modalità di sola valutazione richiede una sessione sorgente specificata tramite 'source_session_id'.")
 
-		if self.requested_device == "mps" and self.requested_dtype != "float32":
-			raise ValueError("Il dispositivo MPS supporta solo il tipo di dato float32.")
+		if self.requested_device == "mps" and self.requested_dtype != "torch.float32":
+			raise ValueError("Il dispositivo MPS supporta solo il tipo di dato 'torch.float32'.")
 
 		if self.random_seed < 0:
 			raise ValueError("Il 'random_seed' non può essere negativo.")
@@ -2127,27 +2131,13 @@ class SessionConfig:
 			#	--------------------------------------------------------	#
 			#	Validazione dell'input.
 
-			if not isinstance(fit_dict, dict):
-				raise ValueError(f"La sezione '{name}' deve essere rappresentata da un oggetto JSON.")
-
-			required_sections = {"training", "optimizer", "scheduler", "loss"}
-			unknown_sections = fit_dict.keys() - required_sections
-			if unknown_sections:
-				raise ValueError(
-					f"Sezioni sconosciute in '{name}': "
-					f"{sorted(unknown_sections)}"
-				)
+			check_keys(fit_dict, REQUIRED_FIT_KEYS, name, check_unknown=True)
 
 			#	--------------------------------------------------------	#
 			#	Costruzione di FitConfig da sessione esistente.
 
 			if not partial:
-				missing_sections = required_sections - fit_dict.keys()
-				if missing_sections:
-					raise ValueError(
-						f"Chiavi mancanti nella sezione '{name}': "
-						f"{sorted(missing_sections)}"
-					)
+				check_keys(fit_dict, REQUIRED_FIT_KEYS, name, check_missing=True)
 
 				scheduler_dict = fit_dict["scheduler"]
 				if scheduler_dict is None:
@@ -2213,24 +2203,11 @@ class SessionConfig:
 
 		def _build_branch(branch_dict: dict, is_multimodal: bool) -> BranchConfig:
 
-			if not isinstance(branch_dict, dict):
-				raise ValueError("La sezione 'branches' deve contenere oggetti JSON.")
-
-			required_sections = {
-				"name", "architecture", "input_kind",
-				"preprocessing", "fit",
-			}
-
 			#	--------------------------------------------------------	#
 			#	Costruzione di BranchConfig da sessione esistente.
 
 			if not partial:
-				missing_sections = required_sections - branch_dict.keys()
-				if missing_sections:
-					raise ValueError(
-						"Chiavi mancanti nella configurazione del branch: "
-						f"{sorted(missing_sections)}"
-					)
+				check_keys(branch_dict, REQUIRED_BRANCH_KEYS, "branch", check_missing=True)
 
 				fit_dict = branch_dict["fit"]
 				fit = _build_fit(fit_dict, name="fit") if fit_dict is not None else None
@@ -2258,13 +2235,7 @@ class SessionConfig:
 			#	Costruzione di BranchConfig da configurazione parziale.
 
 			# Verifica l'assenza di chiavi non riconosciute nel dizionario del branch.
-			required_sections.add("quantum")
-			unknown_sections = branch_dict.keys() - required_sections
-			if unknown_sections:
-				raise ValueError(
-					"Sezioni sconosciute nella configurazione del branch: "
-					f"{sorted(unknown_sections)}"
-				)
+			check_keys(branch_dict, ALLOWED_BRANCH_KEYS, "branch", check_unknown=True)
 
 			# Recupera la configurazione base predefinita per BranchConfig.
 			branch_defaults = BranchConfig.from_defaults()
@@ -2336,26 +2307,13 @@ class SessionConfig:
 
 		def _from_dict(session_dict) -> "SessionConfig":
 
-			if not isinstance(session_dict, dict):
-				raise ValueError("La configurazione deve essere rappresentata da un oggetto JSON.")
-
-			required_sections = {"traffic", "kfold", "model"}
-
-			if not partial:
-				missing_sections = required_sections - session_dict.keys()
-				if missing_sections:
-					raise ValueError(
-						"Sezioni mancanti nel file di configurazione: "
-						f"{sorted(missing_sections)}"
-					)
-
-			else:
-				unknown_sections = session_dict.keys() - required_sections
-				if unknown_sections:
-					raise ValueError(
-						"Sezioni sconosciute nel file di configurazione: "
-						f"{sorted(unknown_sections)}"
-					)
+			check_keys(
+				session_dict,
+				REQUIRED_SESSION_SECTIONS,
+				"session",
+				check_missing= (not partial),
+				check_unknown= partial,
+			)
 
 			#	--------------------------------------------------------	#
 			#	Costruzione dell'oggetto TrafficConfig
@@ -2363,18 +2321,13 @@ class SessionConfig:
 			# Elabora la sezione se la configurazione è completa oppure se è presente nel JSON parziale.
 			if not partial or "traffic" in session_dict:
 				traffic_dict = session_dict["traffic"]
-				if not isinstance(traffic_dict, dict):
-					raise ValueError("La sezione 'traffic' deve essere un oggetto JSON.")
+				check_keys(
+					traffic_dict, REQUIRED_TRAFFIC_KEYS, "traffic",
+					check_missing= (not partial),
+				)
 
 				# Caricamento completo: tutte le chiavi obbligatorie devono essere presenti.
 				if not partial:
-					required_sections = {"mtu", "bin_size", "filters"}
-					missing_sections = required_sections - traffic_dict.keys()
-					if missing_sections:
-						raise ValueError(
-							"Chiavi mancanti nella sezione 'traffic': "
-							f"{sorted(missing_sections)}"
-						)
 
 					filters_dict = traffic_dict["filters"]
 					if filters_dict is None:
@@ -2449,15 +2402,7 @@ class SessionConfig:
 
 			if not partial or "model" in session_dict:
 				model_dict = session_dict["model"]
-				if not isinstance(model_dict, dict):
-					raise ValueError("La sezione 'model' deve essere rappresentata da un oggetto JSON.")
-
-				unknown_model_sections = model_dict.keys() - {"branches", "joint", "fusion"}
-				if unknown_model_sections:
-					raise ValueError(
-						"Sezioni sconosciute in 'model': "
-						f"{sorted(unknown_model_sections)}"
-					)
+				check_keys(model_dict, ALLOWED_MODEL_SECTIONS, "model", check_unknown=True)
 
 				branches_list = model_dict.get("branches")
 				if not isinstance(branches_list, list) or not branches_list:
@@ -2676,18 +2621,7 @@ class RuntimeConfig:
 		#	Costruzione dell'istanza.
 
 		def _from_dict(runtime_dict) -> "RuntimeConfig":
-
-			if not isinstance(runtime_dict, dict):
-				raise ValueError("La configurazione deve essere rappresentata da un oggetto JSON.")
-
-			required_sections = {"flags", "launch"}
-
-			missing_sections = required_sections - runtime_dict.keys()
-			if missing_sections:
-				raise ValueError(
-					"Chiavi mancanti nel file di configurazione: "
-					f"{sorted(missing_sections)}"
-				)
+			check_keys(runtime_dict, REQUIRED_RUNTIME_SECTIONS, "runtime", check_missing=True)
 
 			launch_dict = runtime_dict["launch"]
 			if not isinstance(launch_dict, dict):
@@ -2865,18 +2799,7 @@ class ExecutionConfig:
 		#	Costruzione dell'istanza.
 
 		def _from_dict(execution_dict) -> "ExecutionConfig":
-
-			if not isinstance(execution_dict, dict):
-				raise ValueError("La sezione 'execution' deve essere un oggetto JSON.")
-
-			required_keys = {"session_id", "classical_device", "classical_dtype"}
-
-			missing_keys = required_keys - execution_dict.keys()
-			if missing_keys:
-				raise ValueError(
-					"Chiavi mancanti nel file di configurazione: "
-					f"{sorted(missing_keys)}"
-				)
+			check_keys(execution_dict, REQUIRED_EXECUTION_KEYS, "execution", check_missing=True)
 
 			return _instantiate(
 				cls,

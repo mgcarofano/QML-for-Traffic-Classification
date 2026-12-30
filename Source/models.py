@@ -4,13 +4,19 @@
 
 	---
 
-	Questo modulo centralizza la definizione, la costruzione e la selezione dei modelli utilizzati per l'addestramento e la valutazione dei dataset di traffico di rete. Riunisce le architetture classiche e le reti quantistiche (e ibride), insieme alle funzioni di utilità per la gestione e selezione dei modelli.
+	Questo modulo centralizza la definizione, la costruzione e la selezione dei modelli utilizzati per l'addestramento e la valutazione dei dataset di traffico di rete. Riunisce le architetture classiche e le reti quantistiche (e ibride), insieme alle funzioni di utilità per la gestione, la validazione e la composizione dei modelli.
 
-	I componenti comuni sono organizzati in blocchi riutilizzabili per ridurre la duplicazione del codice e separare l'estrazione delle feature, l'elaborazione quantistica e la classificazione.
+	Le architetture registrate in `MODEL_REGISTRY` sono progettate come unità riutilizzabili, evitando di creare una nuova implementazione per ogni combinazione possibile di viste o modelli. A partire da quest'ultimo, la funzione `select_branch()` seleziona e istanzia un'architettura in due modalità distinte:
+	1.	Come modello completo per la classificazione unimodale diretta, oppure
+	2.	Come encoder per l'estrazione del vettore di feature, successivamente combinato all'interno di un modello multimodale e proiettato da una fusion head per produrre i logits finali.
+
+	**Flusso interno dei branch:** \n
+	I componenti comuni sono organizzati in blocchi riutilizzabili per ridurre la duplicazione del codice e separare l'estrazione delle feature, l'elaborazione quantistica e la classificazione. Internamente, ogni branch elabora il tensore in ingresso attraverso una sequenza modulare di stadi: l'input viene pre-processato da _prepare_input(), quindi trasformato dal feature_extractor e adattato dimensionalmente dall'input_adapter, poi elaborato dal processing_block (classico o quantistico) fino a ottenere il vettore di feature. Quando il modello è impiegato in modalità unimodale, il vettore finale viene proiettato dal classifier sui logits finali.
 
 	**Contratto di immutabilità degli input:** \n
 	Il metodo `forward()` di ogni architettura (e dei relativi blocchi interni) deve trattare i tensori di input `x` ricevuti dal `DataLoader` come di sola lettura e non deve applicarvi modifiche in-place (es. `add_()`, `zero_()`, assegnazioni dirette su viste/slice). Questo vincolo garantisce l'assenza di interferenze tra branch differenti che, in presenza di configurazioni di preprocessing identiche, possono condividere in memoria lo stesso buffer preprocessato.
 
+	**Nota:** \n
 	La preparazione dei dati, la configurazione degli esperimenti e i cicli di addestramento e valutazione restano esterni al modulo. La scelta del dispositivo di calcolo, della precisione numerica e dei seed globali è demandata al codice chiamante.
 """
 

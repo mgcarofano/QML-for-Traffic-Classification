@@ -4,7 +4,7 @@
 
     ---
 
-    Questo modulo centralizza il vocabolario globale delle opzioni ammissibili (e.g. costanti `AVAILABLE_*`, ...) e i nomi standardizzati utilizzati nei report del framework QML, distinguendo ciò che il framework supporta (vedi questo file) dai valori di default e dalle scelte specifiche della singola sessione (vedi `configuration.py`)
+    Questo modulo centralizza il vocabolario globale delle opzioni ammissibili (e.g. costanti `AVAILABLE_*`), i nomi standardizzati utilizzati nei report e gli insiemi di chiavi attese per la validazione dei file JSON del framework QML, distinguendo ciò che il framework supporta (vedi questo file) dai valori di default e dalle scelte specifiche della singola sessione (vedi `configuration.py`).
 """
 
 #   ####################################################################    #
@@ -82,7 +82,50 @@ AVAILABLE_FEATURE_NORMALIZATIONS: frozenset[str] = frozenset({
     "l2", "layernorm",
 })
 
+# LaunchConfig
+AVAILABLE_REQUESTED_DEVICES: frozenset[str] = frozenset({
+    "auto", "cpu", "cuda", "mps"
+})
+
 # ExecutionConfig
 AVAILABLE_CLASSICAL_DTYPES: frozenset[str] = frozenset({
     "torch.float32", "torch.float64",
 })
+
+#   ####################################################################    #
+#   Chiavi richieste per il caricamento da JSON (configuration.py)
+
+REQUIRED_SESSION_SECTIONS: frozenset[str] = frozenset({
+    "traffic", "kfold", "model",
+})
+
+REQUIRED_TRAFFIC_KEYS: frozenset[str] = frozenset({
+    "mtu", "bin_size", "filters",
+})
+
+REQUIRED_BRANCH_KEYS: frozenset[str] = frozenset({
+    "name", "architecture", "input_kind", "preprocessing", "fit",
+})
+
+REQUIRED_FIT_KEYS: frozenset[str] = frozenset({
+    "training", "optimizer", "scheduler", "loss",
+})
+
+REQUIRED_RUNTIME_SECTIONS: frozenset[str] = frozenset({
+    "flags", "launch",
+})
+
+REQUIRED_EXECUTION_KEYS: frozenset[str] = frozenset({
+    "session_id", "classical_device", "classical_dtype",
+})
+
+#   ####################################################################    #
+#   Chiavi ammesse per il caricamento da JSON (configuration.py)
+
+ALLOWED_MODEL_SECTIONS: frozenset[str] = frozenset({
+    "branches", "joint", "fusion",
+})
+
+ALLOWED_BRANCH_KEYS: frozenset[str] = \
+    REQUIRED_BRANCH_KEYS | \
+    frozenset({ "quantum", })

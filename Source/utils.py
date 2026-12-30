@@ -193,6 +193,53 @@ def check_option(
 
     # end
 
+def check_keys(
+        data: dict,
+        expected: frozenset[str],
+        section_name: str,
+        check_missing: bool = False,
+        check_unknown: bool = False,
+    ) -> None:
+    """Verifica la presenza di chiavi mancanti e/o sconosciute in un dizionario rispetto a `expected`.
+
+    Args:
+        data (dict): Dizionario da validare (tipicamente una sezione caricata da JSON).
+        expected (frozenset[str]): Insieme delle chiavi richieste o ammesse per la sezione.
+        section_name (str): Nome della sezione, utilizzato nei messaggi di errore.
+        check_missing (bool, optional): Se `True`, solleva `ValueError` se mancano chiavi presenti in `expected`. Defaults to False.
+        check_unknown (bool, optional): Se `True`, solleva `ValueError` se `data` contiene chiavi non presenti in `expected`. Defaults to False.
+
+    Raises:
+        TypeError: Se `data` non è un dizionario.
+        ValueError: Se risultano chiavi mancanti (con `check_missing=True`) o sconosciute (con `check_unknown=True`).
+    """
+
+    if not isinstance(data, dict):
+        raise TypeError(
+            f"La sezione '{section_name}' deve essere un oggetto JSON (dict), "
+            f"ricevuto '{type(data).__name__}'."
+        )
+
+    actual_keys = data.keys()
+
+    if check_unknown:
+        unknown = actual_keys - expected
+        if unknown:
+            raise ValueError(
+                f"Chiavi o sezioni sconosciute in '{section_name}': "
+                f"{sorted(unknown)}"
+            )
+
+    if check_missing:
+        missing = expected - actual_keys
+        if missing:
+            raise ValueError(
+                f"Chiavi o sezioni mancanti in '{section_name}': "
+                f"{sorted(missing)}"
+            )
+
+    # end
+
 #   ####################################################################    #
 #   Gestione degli intervalli temporali
 
